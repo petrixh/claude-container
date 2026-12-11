@@ -2,6 +2,7 @@
 # Initialize firewall with domain/IP whitelist
 # This script sets up iptables rules to only allow outbound connections to whitelisted
 # domains, IPs and subnets. All outbound IPv6 traffic is blocked (except loopback).
+# Private/LAN ranges are blocked by default: whitelist an IP, subnet or domain to allow one.
 #
 # Whitelist entry format (one per line, # starts a comment):
 #   github.com              TCP 80 and 443 to the domain's resolved IPs
@@ -87,15 +88,18 @@ iptables -P OUTPUT DROP
 # Allow loopback
 iptables -A OUTPUT -o lo -j ACCEPT
 
-# Allow Docker bridge network (for DinD variant)
-if ip link show docker0 &>/dev/null; then
-    iptables -A OUTPUT -o docker0 -j ACCEPT
-    echo "Allowing Docker bridge network (docker0)"
-fi
+# Allow the bridges of the Docker daemon running inside this container (DinD
+# variants): docker0 and the br-* bridges of user-defined/compose networks. These
+# interfaces only exist when dockerd runs in this container, and a matching rule on
+# an interface that does not exist (yet) is harmless.
+iptables -A OUTPUT -o docker0 -j ACCEPT
+iptables -A OUTPUT -o br-+ -j ACCEPT
 
-# Allow Docker container networks
-iptables -A OUTPUT -d 172.16.0.0/12 -j ACCEPT
-iptables -A OUTPUT -d 192.168.0.0/16 -j ACCEPT
+# Private, link-local and CGNAT ranges (LAN, the Docker host and its other
+# containers, cloud metadata at 169.254.169.254, Tailscale) are NOT allowed by
+# default. List an IP, subnet or domain in the whitelist to allow one; those rules
+# are added before PRIVATE_RANGES is rejected below.
+PRIVATE_RANGES=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10)
 
 # Allow established connections
 iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
@@ -148,9 +152,13 @@ allow_domain() {
 
     echo "Allowing: $domain (TCP ports $ports)"
 
-    # Resolve domain to IP addresses
+    # Resolve domain to IP addresses. dig queries DNS only, so fall back to getent
+    # for names that are only in /etc/hosts (e.g. --add-host=host.docker.internal:host-gateway)
     local ips
     ips=$(dig +short "$domain" A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)
+    if [[ -z "$ips" ]]; then
+        ips=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)
+    fi
 
     if [[ -z "$ips" ]]; then
         warn "Could not resolve $domain"
@@ -222,7 +230,15 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     process_entry "$line"
 done < "$CONFIG_FILE"
 
-# Allow git protocol (for SSH-based git operations)
+# Reject private ranges that were not whitelisted above, so the port-wide rules
+# below (SSH) cannot reach the LAN
+for range in "${PRIVATE_RANGES[@]}"; do
+    iptables -A OUTPUT -d "$range" -p tcp -j REJECT --reject-with tcp-reset
+    iptables -A OUTPUT -d "$range" -j REJECT --reject-with icmp-admin-prohibited
+done
+echo "Private ranges blocked unless whitelisted: ${PRIVATE_RANGES[*]}"
+
+# Allow git protocol (for SSH-based git operations) to public hosts
 iptables -A OUTPUT -p tcp --dport 22 -j ACCEPT
 
 # Log dropped packets (optional, for debugging)

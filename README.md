@@ -846,6 +846,7 @@ The container uses a whitelist firewall that blocks all outbound traffic except 
 
 - Blocked connections are rejected immediately (no hanging until a timeout).
 - All outbound IPv6 traffic is blocked, except loopback.
+- LAN and other private ranges are blocked by default (see [LAN and Docker Host Access](#lan-and-docker-host-access)).
 - After loading, a self-check verifies that a non-whitelisted IP is rejected and a whitelisted domain is reachable. Failures are printed as warnings; startup continues.
 
 ### Whitelist Entry Format
@@ -871,9 +872,31 @@ Domains are resolved once, when the firewall loads. If a domain's IPs change (co
 - `registry.npmjs.org` - NPM packages
 - `github.com`, `api.github.com` - GitHub
 - `repo1.maven.org`, `repo.maven.apache.org` - Maven Central
-- `playwright.azureedge.net` - Playwright browser downloads
+- `cdn.playwright.dev`, `playwright.download.prss.microsoft.com` - Playwright browser downloads
 - VS Code marketplace domains
 - `registry-1.docker.io`, `auth.docker.io` - Docker Hub (DinD variant)
+
+### LAN and Docker Host Access
+
+Private address ranges are blocked unless you whitelist them, so an agent in the container cannot reach your LAN, the Docker host or cloud metadata endpoints:
+
+| Range | Typically |
+|-------|-----------|
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | LAN, Docker host and other containers on the host's Docker networks |
+| `169.254.0.0/16` | Link-local, cloud metadata (`169.254.169.254`) |
+| `100.64.0.0/10` | CGNAT, Tailscale |
+
+Always allowed: loopback, DNS (port 53, to any resolver) and, in the DinD variants, the containers of the Docker daemon running inside the container (`docker0` and `br-*` bridges). Outbound SSH (port 22) is allowed to public hosts only.
+
+To allow something, add it to the whitelist, ideally with a port:
+
+```
+192.168.1.50:11434           # ollama on a LAN machine
+host.docker.internal:8080    # a service on the Docker host
+172.17.0.0/16                # host's default Docker bridge (host-socket variant: sibling containers, Testcontainers)
+```
+
+`host.docker.internal` resolves out of the box on Docker Desktop; on Linux, start the container with `--add-host=host.docker.internal:host-gateway`.
 
 ### Customizing the Domain Whitelist
 
