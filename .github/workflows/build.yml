@@ -233,6 +233,28 @@ jobs:
           fi
           echo "PASS: sudo policy is applied, enforced and can't be changed by the agent"
 
+      # Test that startup reports the firewall and sudo state actually in effect, above
+      # all when the firewall should be on but its rules could not be applied.
+      - name: Test security check warnings
+        run: |
+          echo "=== Testing security check (${{ matrix.variant }}) ==="
+          check() {
+            local name="$1" fw="$2" sudo="$3" out; shift 3
+            echo "--- $name"
+            out=$(docker run --rm -e DIND_ENABLED=0 "$@" claude-container:${{ matrix.variant }}-test true 2>&1)
+            sed -n '/^Security check:/,$p' <<< "$out"
+            grep -qF "$fw" <<< "$out" || { echo "$out"; echo "FAIL: expected '$fw'"; exit 1; }
+            grep -qF "$sudo" <<< "$out" || { echo "$out"; echo "FAIL: expected '$sudo'"; exit 1; }
+          }
+          NET="--cap-add=NET_ADMIN --cap-add=NET_RAW"
+          check "Firewall skipped, default sudo" "FIREWALL IS OFF" "SUDO IS UNRESTRICTED" -e SKIP_FIREWALL=1
+          check "Firewall on but no NET_ADMIN" "FIREWALL IS ENABLED BUT NOT ACTIVE" "SUDO IS UNRESTRICTED"
+          check "Firewall on, restricted sudo" "OK: firewall is active" "OK: sudo is restricted" \
+            $NET -e SUDO_ALLOWED_COMMANDS=none
+          check "Allowlisted shell" "OK: firewall is active" "UNRESTRICTED DESPITE THE SUDO SETTINGS" \
+            $NET -e SUDO_ALLOWED_COMMANDS=/bin/sh
+          echo "PASS: security check reports the actual firewall and sudo state"
+
       # Test Playwright (base + opencode share the playwright layer)
       - name: Test Playwright installation
         if: matrix.variant == 'base' || matrix.variant == 'opencode'

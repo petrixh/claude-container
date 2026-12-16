@@ -953,6 +953,21 @@ docker run -it --rm \
 
 Edit the file on the host, then run `firewall-reload` inside the container. Mount the directory rather than the single file: most editors save by writing a new file and renaming it, and a single-file bind mount keeps showing the old version until the container restarts.
 
+### Startup Security Check
+
+As its last step, startup checks what is actually in effect (not just what was configured) and prints a warning for each problem:
+
+| Warning | Meaning |
+|---------|---------|
+| `FIREWALL IS OFF` | `SKIP_FIREWALL=1` is set |
+| `FIREWALL IS ENABLED BUT NOT ACTIVE` | It should be on, but the rules are not in place, e.g. because `--cap-add=NET_ADMIN` is missing |
+| `FIREWALL IS NOT FULLY APPLIED` | Loading stopped halfway, or the rules were changed afterwards |
+| `FIREWALL DOES NOT COVER IPv6` | The container has IPv6, but it could not be blocked |
+| `SUDO IS UNRESTRICTED` | `node` can run anything as root, including turning the firewall off (see [Sudo Policy](#sudo-policy)) |
+| `SUDO IS RESTRICTED, BUT DOCKER GIVES ROOT ACCESS` | `node` can use Docker, which is equivalent to root |
+
+The container starts anyway. In dev containers the output is in the `postStartCommand` log, not in your terminal. To repeat the check at any time, run `sudo /usr/local/sbin/container-init`; it works under every sudo policy and changes nothing after the first run.
+
 ### Runtime Firewall Commands
 
 Inside the container:
@@ -983,7 +998,7 @@ By default the `node` user, and therefore the agent, has passwordless sudo for e
 
 How it works:
 
-- At container start, `container-init` (run as root by the entrypoint, or by `postStartCommand` in the dev containers) starts the Docker daemon (DinD), loads the firewall, then installs the sudo policy as its last step. It runs once per container start: calling it again later does nothing, so the agent can't re-run it with its own settings.
+- At container start, `container-init` (run as root by the entrypoint, or by `postStartCommand` in the dev containers) starts the Docker daemon (DinD), loads the firewall, then installs the sudo policy as its last step. It runs once per container start: calling it again later only repeats the [security check](#startup-security-check), so the agent can't re-run it with its own settings.
 - Scripts that run as root live in the root-owned `/usr/local/sbin`. `/usr/local/bin` is writable by `node`, so the old paths there are only links kept for compatibility. Point your own configs at `/usr/local/sbin/...`.
 - `firewall-status` and `container-init` are always allowed without a password.
 - Settings apply at container start. Changing them requires recreating the container.

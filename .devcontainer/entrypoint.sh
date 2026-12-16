@@ -114,13 +114,6 @@ HOOKEOF
     echo "Notification hooks configured for: ${NOTIFICATION_URL}"
 fi
 
-# Privileged setup: Docker daemon (DinD), firewall (needs NET_ADMIN) and sudo policy.
-# Runs once per container start; re-running this entrypoint skips it.
-if ! sudo -n /usr/local/sbin/container-init; then
-    echo "Error: container initialization failed."
-    exit 1
-fi
-
 # Show Chrome DevTools remote debugging hint.
 # Copy-paste instruction the user can hand to their coding agent (Claude/OpenCode)
 # so it launches a browser you can attach DevTools to from your host.
@@ -138,6 +131,14 @@ echo "  - Raw Playwright: chromium.launch({ args: ['--remote-debugging-port=9222
 echo "  ---------------------------------------------------------------------------"
 echo "  Then forward port 9222 to your machine and open chrome://inspect."
 echo ""
+
+# Privileged setup: Docker daemon (DinD), firewall (needs NET_ADMIN) and sudo policy.
+# Runs once per container start; re-running this entrypoint only repeats its security
+# check. Kept last so warnings about the firewall or sudo end up right above the prompt.
+if ! sudo -n /usr/local/sbin/container-init; then
+    echo "Error: container initialization failed."
+    exit 1
+fi
 
 # Execute the passed command (or default to zsh)
 exec "$@"

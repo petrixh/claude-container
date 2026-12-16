@@ -1,8 +1,9 @@
 #!/bin/bash
 # Privileged container setup, run as root via sudo by the entrypoint (or a devcontainer
 # postStartCommand): starts the Docker daemon (DinD), loads the firewall and applies the
-# sudo policy. Runs once per container start; later calls are no-ops, so the agent cannot
-# re-run it with its own environment to change the policy.
+# sudo policy, then checks that they took effect. Runs once per container start; later
+# calls only repeat the check, so the agent cannot re-run it with its own environment to
+# change the policy.
 #
 # Settings (passed through sudo via env_keep, see /etc/sudoers.d/container-init):
 #   SKIP_FIREWALL=1          skip the firewall
@@ -26,16 +27,109 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+# ========================================
+# Security check
+# ========================================
+
+print_banner() {
+    echo "!!! ============================================================"
+    printf '!!! %s\n' "$@"
+    echo "!!! ============================================================"
+}
+
+# Prints active, incomplete or inactive, from the live rules rather than the settings
+probe_firewall() {
+    local err
+    if ! iptables -S OUTPUT 2>/dev/null | grep -qx -- '-P OUTPUT DROP'; then
+        echo inactive
+        return
+    fi
+    # TEST-NET-1 is never routed, so only the firewall's own REJECT answers "refused"
+    err=$(timeout 3 bash -c 'exec 3<>/dev/tcp/192.0.2.1/80' 2>&1)
+    if [[ "$err" != *"Connection refused"* ]]; then
+        echo incomplete
+    # Without usable ip6tables, IPv6 is only a problem if an interface has an address
+    elif ! ip6tables -S OUTPUT 2>/dev/null | grep -qx -- '-P OUTPUT DROP' \
+        && awk '$NF != "lo" { found = 1 } END { exit !found }' /proc/net/if_inet6 2>/dev/null; then
+        echo ipv6-open
+    else
+        echo active
+    fi
+}
+
+has_net_admin() {
+    local caps
+    caps=$(awk '/^CapEff:/ { print $2 }' /proc/self/status)
+    (( 16#$caps >> 12 & 1 ))
+}
+
+# Report what is actually in effect, which can differ from what was configured.
+# Read-only, and also run on later calls, so the state can be checked at any time.
+security_check() {
+    local firewall_mode sudo_mode firewall reason
+    if [[ ! -f "$STATE_DIR/firewall-mode" ]]; then
+        echo "Initialization has not finished (still running, or interrupted), skipping the security check."
+        return
+    fi
+    firewall_mode=$(< "$STATE_DIR/firewall-mode")
+    sudo_mode=$(< "$STATE_DIR/sudo-mode")
+
+    echo "Security check:"
+    firewall=$(probe_firewall)
+    if [[ "$firewall" == "active" ]]; then
+        echo "  OK: firewall is active"
+    elif [[ "$firewall" == "ipv6-open" ]]; then
+        print_banner "WARNING: FIREWALL DOES NOT COVER IPv6" \
+            "IPv4 is filtered, but outbound IPv6 is not blocked. See the firewall output at startup."
+    elif [[ "$firewall" == "incomplete" ]]; then
+        print_banner "WARNING: FIREWALL IS NOT FULLY APPLIED" \
+            "Some rules are missing or were changed, so it may not block what it should." \
+            "See the firewall output at startup, or inspect the rules with: firewall-status"
+    elif [[ "$firewall_mode" == "off" ]]; then
+        print_banner "WARNING: FIREWALL IS OFF (SKIP_FIREWALL=1)" \
+            "The agent can reach the whole internet, your LAN and the Docker host."
+    else
+        reason="See the firewall output at startup for the reason, then run: firewall-reload"
+        has_net_admin || reason="The container lacks NET_ADMIN: add --cap-add=NET_ADMIN --cap-add=NET_RAW."
+        print_banner "WARNING: FIREWALL IS ENABLED BUT NOT ACTIVE" \
+            "It should be on, but its rules are not in place: nothing is blocked." \
+            "$reason"
+    fi
+
+    # Being able to run a shell as root without a password is full access
+    if runuser -u node -- sudo -n /bin/sh -c 'exit 0' &>/dev/null; then
+        if [[ "$sudo_mode" == "restricted" ]]; then
+            print_banner "WARNING: SUDO IS UNRESTRICTED DESPITE THE SUDO SETTINGS" \
+                "node can still run anything as root without a password, including turning" \
+                "the firewall off. Check SUDO_ALLOWED_COMMANDS for shells."
+        else
+            print_banner "WARNING: SUDO IS UNRESTRICTED" \
+                "The agent can run anything as root without a password, including turning" \
+                "the firewall off. Set SUDO_ALLOWED_COMMANDS and/or SUDO_PASSWORD_HASH to restrict it."
+        fi
+    # Docker access is root access: the policy can't contain an agent that can run containers
+    elif id -nG node | grep -qw docker && [[ -S /var/run/docker.sock ]]; then
+        print_banner "WARNING: SUDO IS RESTRICTED, BUT DOCKER GIVES ROOT ACCESS" \
+            "node can use Docker (docker group), which is equivalent to root, so the sudo" \
+            "restrictions are advisory. DIND_ENABLED=0 disables the Docker daemon."
+    else
+        echo "  OK: sudo is restricted"
+    fi
+    echo ""
+}
+
 # Container start identity: host boot + PID 1 start time. A restart changes PID 1.
 pid1_stat=$(< /proc/1/stat)
 pid1_stat="${pid1_stat##*) }"
 read -ra pid1_fields <<< "$pid1_stat"
 start_id="$(< /proc/sys/kernel/random/boot_id) ${pid1_fields[19]}"
 if [[ -f "$STATE_DIR/init-done" && "$(< "$STATE_DIR/init-done")" == "$start_id" ]]; then
-    echo "Container already initialized for this start, nothing to do."
+    echo "Container already initialized for this start, only checking its state."
+    security_check
     exit 0
 fi
 mkdir -p "$STATE_DIR"
+rm -f "$STATE_DIR/firewall-mode"
 echo "$start_id" > "$STATE_DIR/init-done"
 
 # Strip one pair of surrounding quotes: docker run --env-file keeps them literally
@@ -214,17 +308,19 @@ Defaults:node timestamp_timeout=0"
         rm -f "$NODE_SUDOERS"
         echo "  Error: could not install a sudo policy, sudo access removed"
     fi
-
-    # Docker access is root access: the policy can't contain an agent that can run containers
-    if id -nG node | grep -qw docker && [[ -S /var/run/docker.sock ]]; then
-        echo "  Warning: node can use Docker (docker group), which is equivalent to root."
-        echo "           Sudo restrictions are advisory while Docker is available (DIND_ENABLED=0 disables it)."
-    fi
 }
 
 if [[ "$SUDO_MODE" == "restricted" ]]; then
     apply_sudo_policy
     echo ""
 fi
+
+# Written last: it also tells later calls that initialization has finished
+if [[ "${SKIP_FIREWALL:-0}" == "1" ]]; then
+    echo off > "$STATE_DIR/firewall-mode"
+else
+    echo on > "$STATE_DIR/firewall-mode"
+fi
+security_check
 
 exit $EXIT_CODE

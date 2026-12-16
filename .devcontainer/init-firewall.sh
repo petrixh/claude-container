@@ -52,7 +52,7 @@ done
 if [[ -z "$CONFIG_FILE" ]]; then
     echo "Warning: No whitelist found at $MOUNTED_CONFIG, $WORKSPACE_CONFIG or $FALLBACK_CONFIG"
     echo "Firewall will not be configured."
-    exit 0
+    exit 1
 fi
 
 echo "Loading allowed domains from: $CONFIG_FILE"
