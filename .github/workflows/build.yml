@@ -292,16 +292,16 @@ jobs:
       # starts and stops.
       #
       # Runs the OpenCode entrypoint itself rather than /bin/bash, so the directory
-      # creation is exercised rather than simulated. It is named explicitly instead
-      # of using the image default because opencode-dind's default entrypoint starts
-      # dockerd first, which needs --privileged; entrypoint.sh is the OpenCode one in
-      # both variants.
+      # creation is exercised rather than simulated; entrypoint.sh is the OpenCode one
+      # in both variants. DIND_ENABLED=0 because its container-init would otherwise
+      # start dockerd in opencode-dind, which needs --privileged.
       - name: Test OpenCode installation
         if: matrix.variant == 'opencode' || matrix.variant == 'opencode-dind'
         run: |
           echo "=== Testing OpenCode CLI (${{ matrix.variant }}) ==="
           docker run --rm --entrypoint /usr/local/bin/entrypoint.sh \
             -e SKIP_FIREWALL=1 \
+            -e DIND_ENABLED=0 \
             claude-container:${{ matrix.variant }}-test \
             bash -c '
               set -e
