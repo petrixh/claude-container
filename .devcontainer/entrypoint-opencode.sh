@@ -90,21 +90,6 @@ if [[ -n "${GIT_USER_EMAIL:-}" ]]; then
     echo "Git user.email configured: ${GIT_USER_EMAIL}"
 fi
 
-# Initialize firewall if we have the capability (unless SKIP_FIREWALL is set)
-# This requires NET_ADMIN capability to be set
-if [[ "${SKIP_FIREWALL:-0}" == "1" ]]; then
-    echo "SKIP_FIREWALL=1 detected, skipping firewall initialization."
-    echo ""
-elif command -v iptables &> /dev/null; then
-    echo "Initializing firewall..."
-    if sudo /usr/local/bin/init-firewall.sh; then
-        echo "Firewall initialized successfully."
-    else
-        echo "Warning: Firewall initialization failed. Continuing without firewall."
-    fi
-    echo ""
-fi
-
 # Show Chrome DevTools remote debugging hint.
 # Copy-paste instruction the user can hand to their coding agent (Claude/OpenCode)
 # so it launches a browser you can attach DevTools to from your host.
@@ -131,6 +116,14 @@ echo "  Scripted runs:     'opencode run --standalone ...' uses a private server
 echo "  Custom models need explicit limit + capabilities in opencode.json - the model"
 echo "  catalog host (models.opencode.ai) is blocked by the firewall by default."
 echo ""
+
+# Privileged setup: Docker daemon (DinD), firewall (needs NET_ADMIN) and sudo policy.
+# Runs once per container start; re-running this entrypoint only repeats its security
+# check. Kept last so warnings about the firewall or sudo end up right above the prompt.
+if ! sudo -n /usr/local/sbin/container-init; then
+    echo "Error: container initialization failed."
+    exit 1
+fi
 
 # Execute the passed command (or default to zsh)
 exec "$@"
