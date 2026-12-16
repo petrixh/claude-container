@@ -139,6 +139,8 @@ then create a deccontainer file under `.devcontainer/devcontainer.json` with the
   "mounts": [
     "source=./m2-cache,target=/home/node/.m2,type=bind,consistency=cached",
     //     "source=claude-code-bashhistory-${devcontainerId},target=/commandhistory,type=volume",
+    // Your own firewall whitelist, read-only and from outside the project (see "Customizing the Domain Whitelist")
+    //     "source=${localEnv:HOME}/.config/claude-container,target=/etc/claude-container,type=bind,readonly",
     "source=./dot-claude,target=/home/node/.claude,type=bind,consistency=cached"
   ],
   "forwardPorts": [
@@ -907,15 +909,39 @@ The firewall uses the first whitelist it finds:
 2. `/workspace/.devcontainer/allowed-domains.conf` (ignored when [sudo is restricted](#sudo-policy): the agent can edit it)
 3. `/usr/local/etc/allowed-domains.conf` (baked-in default)
 
-When sudo is restricted, any whitelist the `node` user can modify is ignored, so mount yours read-only.
+> **Mount your whitelist read-only.** When [sudo is restricted](#sudo-policy), a whitelist the `node` user can modify is ignored and the next one in the list is used, usually the baked-in default. Your own entries are then blocked, and the startup log shows `Ignoring /etc/claude-container/allowed-domains.conf: writable by node`.
 
-To use your own whitelist, keep it in a directory on the host and bind mount the **directory** read-only:
+To use your own whitelist, keep it in a directory on the host and bind mount the **directory** read-only. Create it before starting the container:
 
 ```bash
 # Copy the default config from this repo
 mkdir -p ~/.config/claude-container
 cp .devcontainer/allowed-domains.conf ~/.config/claude-container/
+```
 
+Keep that directory **outside the project**. If it is also reachable through the writable `/workspace` mount, the agent can edit it there, and the firewall can't detect that.
+
+**Dev container** - add it to `mounts` in `devcontainer.json`; `readonly` is the important part:
+
+```jsonc
+"mounts": [
+  // ...your other mounts
+  "source=${localEnv:HOME}/.config/claude-container,target=/etc/claude-container,type=bind,readonly"
+]
+```
+
+On a Windows host, use `${localEnv:USERPROFILE}` instead of `${localEnv:HOME}`. Rebuild the container after changing `mounts`.
+
+**Docker Compose** - add it to the service's `volumes`:
+
+```yaml
+volumes:
+  - ${HOME}/.config/claude-container:/etc/claude-container:ro
+```
+
+**Docker run:**
+
+```bash
 docker run -it --rm \
   --cap-add=NET_ADMIN \
   --cap-add=NET_RAW \
@@ -1253,6 +1279,8 @@ docker build -t claude-container:base --target base .devcontainer/
 echo "mydomain.com" | sudo tee -a /usr/local/etc/allowed-domains.conf
 firewall-reload
 ```
+
+**Domain is in your whitelist but still blocked?** Check the startup log for `Loading allowed domains from:` to see which file was used. If it says `Ignoring ...: writable by node`, mount the whitelist [read-only](#customizing-the-domain-whitelist).
 
 ### Permission Denied Errors
 
