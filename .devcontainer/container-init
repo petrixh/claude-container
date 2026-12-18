@@ -1,7 +1,7 @@
 #!/bin/bash
 # Privileged container setup, run as root via sudo by the entrypoint (or a devcontainer
-# postStartCommand): starts the Docker daemon (DinD), loads the firewall and applies the
-# sudo policy, then checks that they took effect. Runs once per container start; later
+# postStartCommand): starts the Docker daemon (DinD), loads the firewall, starts the
+# optional SSH server and applies the sudo policy, then checks that they took effect. Runs once per container start; later
 # calls only repeat the check, so the agent cannot re-run it with its own environment to
 # change the policy.
 #
@@ -12,6 +12,8 @@
 #                            password, or "none" for no commands
 #   SUDO_PASSWORD_HASH       crypt hash (openssl passwd -6); all other commands then
 #                            require this password
+#   SSH_PUBLIC_KEY           public key(s), one per line: start sshd on port 2222 with
+#                            public key login only (see setup-ssh)
 
 set -u
 
@@ -197,6 +199,15 @@ elif command -v iptables &> /dev/null; then
     else
         echo "Warning: Firewall initialization failed. Continuing without firewall."
     fi
+    echo ""
+fi
+
+# ========================================
+# SSH server (optional)
+# ========================================
+# Before the sudo policy, which can leave node without non-interactive sudo
+if ! /usr/local/sbin/setup-ssh; then
+    echo "Warning: SSH server setup failed. Continuing without SSH."
     echo ""
 fi
 

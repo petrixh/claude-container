@@ -1,0 +1,137 @@
+#!/bin/bash
+# Optional SSH server, run as root by container-init once per container start,
+# before the sudo policy is applied. Does nothing unless SSH_PUBLIC_KEY is set.
+#
+# When it holds at least one valid public key, the keys are written to the
+# root-owned /etc/ssh/authorized_keys/node and sshd is started on port 2222 for
+# the node user with public key login only (/etc/ssh/sshd_config.d/00-container.conf).
+# Before starting sshd, the effective configuration is checked: if password,
+# keyboard-interactive or root login could be possible, sshd is not started.
+#
+# SSH_PUBLIC_KEY may hold one key, or several separated by newlines.
+
+set -u
+
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+SSH_PORT=2222
+KEYS_DIR=/etc/ssh/authorized_keys
+KEYS_FILE="$KEYS_DIR/node"
+ENV_SNAPSHOT=/var/lib/claude-container/ssh-env
+
+if [[ $EUID -ne 0 ]]; then
+    echo "setup-ssh must run as root (it is run by container-init)" >&2
+    exit 1
+fi
+
+# Keys from an earlier start must not outlive the setting that provided them
+rm -f "$KEYS_FILE" "$ENV_SNAPSHOT"
+
+KEYS="${SSH_PUBLIC_KEY:-}"
+# Strip one pair of surrounding quotes: docker run --env-file keeps them literally
+if [[ "$KEYS" =~ ^\'(.*)\'$ || "$KEYS" =~ ^\"(.*)\"$ ]]; then
+    KEYS="${BASH_REMATCH[1]}"
+fi
+[[ -z "${KEYS//[[:space:]]/}" ]] && exit 0
+
+echo "Setting up SSH server..."
+
+# Validate each key, collect the valid ones
+valid_keys=()
+while IFS= read -r key || [[ -n "$key" ]]; do
+    # Trim surrounding whitespace (and CR from Windows-edited env files)
+    key="${key//$'\r'/}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ -z "$key" ]] && continue
+    if ! ssh-keygen -l -f <(printf '%s\n' "$key") > /dev/null 2>&1; then
+        echo "  Warning: SSH_PUBLIC_KEY entry is not a valid public key, skipping: ${key:0:40}..."
+        continue
+    fi
+    valid_keys+=("$key")
+done <<< "$KEYS"
+
+if [[ ${#valid_keys[@]} -eq 0 ]]; then
+    echo "  Warning: SSH_PUBLIC_KEY is set but contains no valid keys. SSH server not started."
+    echo ""
+    exit 0
+fi
+
+mkdir -p "$KEYS_DIR"
+chown root:root "$KEYS_DIR"
+chmod 0755 "$KEYS_DIR"
+printf '%s\n' "${valid_keys[@]}" > "$KEYS_FILE"
+chown root:root "$KEYS_FILE"
+chmod 0644 "$KEYS_FILE"
+
+# SSH sessions don't inherit the container's environment (GH_TOKEN, JAVA_HOME,
+# CLAUDE_CONFIG_DIR, PATH, ...), and sudo has reset ours. Snapshot the environment
+# the container was started with (PID 1) so ~/.zshenv can load it for SSH logins,
+# making them behave like `docker exec` shells. PID 1 normally runs as node, and
+# without CAP_SYS_PTRACE root may not read another user's environ, so try as node.
+pid1_environ() {
+    runuser -u node -- cat /proc/1/environ 2>/dev/null || cat /proc/1/environ 2>/dev/null
+}
+if ! pid1_environ > /dev/null; then
+    echo "  Warning: can't read the container environment, SSH sessions won't have it."
+fi
+{
+    while IFS= read -r -d '' entry; do
+        name="${entry%%=*}"
+        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        case "$name" in
+            HOME|PWD|OLDPWD|SHLVL|HOSTNAME|TERM|USER|LOGNAME|SHELL|MAIL|_) continue ;;
+            SSH_PUBLIC_KEY|SUDO_PASSWORD_HASH|SUDO_ALLOWED_COMMANDS) continue ;;
+        esac
+        printf 'export %s=%q\n' "$name" "${entry#*=}"
+    done < <(pid1_environ)
+} > "$ENV_SNAPSHOT.tmp"
+chown root:node "$ENV_SNAPSHOT.tmp"
+chmod 0640 "$ENV_SNAPSHOT.tmp"
+mv "$ENV_SNAPSHOT.tmp" "$ENV_SNAPSHOT"
+
+# Use zsh for SSH logins, matching the container's default shell
+if [[ "$(getent passwd node | cut -d: -f7)" != "/bin/zsh" ]]; then
+    usermod -s /bin/zsh node
+fi
+
+# Host keys are removed at build time so every container gets its own
+ssh-keygen -A > /dev/null
+mkdir -p /run/sshd
+
+# Fail closed: only start sshd if public key is the only way to log in. This
+# catches a config change or another drop-in that would re-enable passwords
+# (a SUDO_PASSWORD_HASH password must never work over SSH).
+effective=$(sshd -T -C user=node,host=localhost,addr=127.0.0.1 2>&1)
+problems=()
+check() {
+    grep -qx "$1" <<< "$effective" || problems+=("expected '$1'")
+}
+check "port $SSH_PORT"
+check "authenticationmethods publickey"
+check "passwordauthentication no"
+check "kbdinteractiveauthentication no"
+check "permitemptypasswords no"
+check "permitrootlogin no"
+check "allowusers node"
+check "authorizedkeysfile $KEYS_DIR/%u"
+if [[ ${#problems[@]} -gt 0 ]]; then
+    echo "  Error: sshd configuration allows more than public key login, SSH server not started:"
+    printf '    %s\n' "${problems[@]}"
+    rm -f "$KEYS_FILE"
+    echo ""
+    exit 1
+fi
+
+if pgrep -x sshd > /dev/null; then
+    echo "  SSH server already running on port $SSH_PORT."
+elif ! /usr/sbin/sshd; then
+    echo "  Error: sshd failed to start."
+    echo ""
+    exit 1
+else
+    echo "  SSH server started on port $SSH_PORT, public key login only (${#valid_keys[@]} key(s) authorized)."
+fi
+echo "  Publish the port (e.g. -p 2222:2222), then: ssh -p 2222 node@localhost"
+echo ""

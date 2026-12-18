@@ -30,8 +30,12 @@ services:
       - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
       - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
       - NOTIFICATION_URL=${NOTIFICATION_URL:-}
+      - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
       - "9222:9222"
+      # Optional SSH access (set SSH_PUBLIC_KEY): uncomment to publish sshd.
+      # Change the host port (left side) when running several containers.
+      # - "2222:2222"
     working_dir: /workspace
     stdin_open: true
     tty: true
@@ -74,8 +78,12 @@ services:
       - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
       - DIND_ENABLED=${DIND_ENABLED:-1}
       - NOTIFICATION_URL=${NOTIFICATION_URL:-}
+      - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
       - "9222:9222"
+      # Optional SSH access (set SSH_PUBLIC_KEY): uncomment to publish sshd.
+      # Change the host port (left side) when running several containers.
+      # - "2222:2222"
     working_dir: /workspace
     stdin_open: true
     tty: true
@@ -113,8 +121,12 @@ services:
       - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
       - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
       - NOTIFICATION_URL=${NOTIFICATION_URL:-}
+      - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
       - "9222:9222"
+      # Optional SSH access (set SSH_PUBLIC_KEY): uncomment to publish sshd.
+      # Change the host port (left side) when running several containers.
+      # - "2222:2222"
     working_dir: /workspace
     stdin_open: true
     tty: true
@@ -149,8 +161,12 @@ services:
       - VAADIN_PRO_KEY=${VAADIN_PRO_KEY:-}
       - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
       - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
+      - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
       - "9222:9222"
+      # Optional SSH access (set SSH_PUBLIC_KEY): uncomment to publish sshd.
+      # Change the host port (left side) when running several containers.
+      # - "2222:2222"
     working_dir: /workspace
     stdin_open: true
     tty: true
@@ -192,8 +208,12 @@ services:
       - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
       - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
       - DIND_ENABLED=${DIND_ENABLED:-1}
+      - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
       - "9222:9222"
+      # Optional SSH access (set SSH_PUBLIC_KEY): uncomment to publish sshd.
+      # Change the host port (left side) when running several containers.
+      # - "2222:2222"
     working_dir: /workspace
     stdin_open: true
     tty: true
