@@ -509,7 +509,7 @@ jobs:
           echo "Test: the server offers public key login only..."
           # Ask with no credentials: sshd answers with every method it would accept
           methods=$(ssh ${SSH_OPTS} -v -o PreferredAuthentications=none node@localhost true 2>&1 \
-            | sed -n 's/.*Authentications that can continue: //p' | head -1)
+            | sed -n 's/.*Authentications that can continue: //p' | head -1 | tr -d '\r')
           echo "Offered: ${methods}"
           [ "${methods}" = publickey ] || { echo "FAIL: expected only publickey, got '${methods}'"; exit 1; }
           if ssh ${SSH_OPTS} -o PubkeyAuthentication=no node@localhost true 2>/dev/null; then

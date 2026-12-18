@@ -68,7 +68,14 @@ chmod 0644 "$KEYS_FILE"
 # SSH sessions don't inherit the container's environment (GH_TOKEN, JAVA_HOME,
 # CLAUDE_CONFIG_DIR, PATH, ...), and sudo has reset ours. Snapshot the environment
 # the container was started with (PID 1) so ~/.zshenv can load it for SSH logins,
-# making them behave like `docker exec` shells.
+# making them behave like `docker exec` shells. PID 1 normally runs as node, and
+# without CAP_SYS_PTRACE root may not read another user's environ, so try as node.
+pid1_environ() {
+    runuser -u node -- cat /proc/1/environ 2>/dev/null || cat /proc/1/environ 2>/dev/null
+}
+if ! pid1_environ > /dev/null; then
+    echo "  Warning: can't read the container environment, SSH sessions won't have it."
+fi
 {
     while IFS= read -r -d '' entry; do
         name="${entry%%=*}"
@@ -78,7 +85,7 @@ chmod 0644 "$KEYS_FILE"
             SSH_PUBLIC_KEY|SUDO_PASSWORD_HASH|SUDO_ALLOWED_COMMANDS) continue ;;
         esac
         printf 'export %s=%q\n' "$name" "${entry#*=}"
-    done < /proc/1/environ
+    done < <(pid1_environ)
 } > "$ENV_SNAPSHOT.tmp"
 chown root:node "$ENV_SNAPSHOT.tmp"
 chmod 0640 "$ENV_SNAPSHOT.tmp"
