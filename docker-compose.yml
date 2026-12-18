@@ -27,6 +27,8 @@ services:
       - CLAUDE_CONFIG_DIR=/home/node/.claude
       - DEVCONTAINER=true
       - VAADIN_PRO_KEY=${VAADIN_PRO_KEY:-}
+      - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
+      - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
       - NOTIFICATION_URL=${NOTIFICATION_URL:-}
       - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
@@ -72,6 +74,9 @@ services:
       - DEVCONTAINER=true
       - DOCKER_HOST=unix:///var/run/docker.sock
       - VAADIN_PRO_KEY=${VAADIN_PRO_KEY:-}
+      - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
+      - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
+      - DIND_ENABLED=${DIND_ENABLED:-1}
       - NOTIFICATION_URL=${NOTIFICATION_URL:-}
       - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
@@ -113,6 +118,8 @@ services:
       - DEVCONTAINER=true
       - DOCKER_HOST=unix:///var/run/docker.sock
       - VAADIN_PRO_KEY=${VAADIN_PRO_KEY:-}
+      - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
+      - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
       - NOTIFICATION_URL=${NOTIFICATION_URL:-}
       - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
@@ -140,8 +147,8 @@ services:
       - NET_ADMIN
       - NET_RAW
     volumes:
-      - ${HOME}/.config/opencode:/home/node/.config/opencode:cached
-      - ${HOME}/.local/share/opencode:/home/node/.local/share/opencode:cached
+      # OpenCode state lives in ./.opencode inside the project, reached through the
+      # workspace mount below - no separate mount needed. See OPENCODE_V2_UPGRADE.md.
       - ./:/workspace:delegated
       - opencode-bashhistory:/commandhistory
     environment:
@@ -152,6 +159,8 @@ services:
       - NODE_OPTIONS=--max-old-space-size=4096
       - DEVCONTAINER=true
       - VAADIN_PRO_KEY=${VAADIN_PRO_KEY:-}
+      - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
+      - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
       - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
       - "9222:9222"
@@ -182,8 +191,8 @@ services:
     security_opt:
       - seccomp:unconfined
     volumes:
-      - ${HOME}/.config/opencode:/home/node/.config/opencode:cached
-      - ${HOME}/.local/share/opencode:/home/node/.local/share/opencode:cached
+      # OpenCode state lives in ./.opencode inside the project, reached through the
+      # workspace mount below - no separate mount needed. See OPENCODE_V2_UPGRADE.md.
       - ./:/workspace:delegated
       - opencode-bashhistory:/commandhistory
       - opencode-docker-data:/var/lib/docker
@@ -196,6 +205,9 @@ services:
       - DEVCONTAINER=true
       - DOCKER_HOST=unix:///var/run/docker.sock
       - VAADIN_PRO_KEY=${VAADIN_PRO_KEY:-}
+      - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
+      - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
+      - DIND_ENABLED=${DIND_ENABLED:-1}
       - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
     ports:
       - "9222:9222"

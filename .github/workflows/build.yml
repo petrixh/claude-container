@@ -101,6 +101,160 @@ jobs:
             '
           echo "PASS: Java 25 (Temurin) is installed and on PATH"
 
+      # Test the firewall with a whitelist mounted read-only at /etc/claude-container.
+      # Every "blocked" target would answer if the firewall let it through, so a
+      # refused connection proves the rule works. Runs init-firewall.sh directly
+      # (not via the entrypoint) so the check is isolated to the firewall itself.
+      - name: Test firewall
+        run: |
+          echo "=== Testing firewall (${{ matrix.variant }}) ==="
+          FW_DIR="${RUNNER_TEMP}/firewall-test"
+          mkdir -p "${FW_DIR}"
+          cat > "${FW_DIR}/allowed-domains.conf" <<'EOF'
+          # Test whitelist
+          dns.google          # stable IPs (api.github.com returns a different IP per lookup on CI runners)
+          1.1.1.1:443         # single IP, port-restricted
+          1.0.0.1             # single IP, all ports
+          10.99.0.0/16        # subnet
+          10.98.0.0/16:22
+          not a domain
+          2001:db8::1
+          EOF
+          docker run --rm --entrypoint /bin/bash \
+            --cap-add=NET_ADMIN --cap-add=NET_RAW \
+            -v "${FW_DIR}:/etc/claude-container:ro" \
+            claude-container:${{ matrix.variant }}-test -c '
+              set -e
+              fail() { echo "FAIL: $*"; exit 1; }
+
+              out=$(sudo /usr/local/sbin/init-firewall.sh) || { echo "$out"; fail "init-firewall.sh exited non-zero"; }
+              echo "$out"
+
+              echo "--- Config and parsing"
+              grep -q "Loading allowed domains from: /etc/claude-container/allowed-domains.conf" <<< "$out" || fail "mounted config not used"
+              grep -q "Skipping '\''10.98.0.0/16:22'\'': port restrictions are not supported for subnets" <<< "$out" || fail "subnet with port not rejected"
+              grep -q "Skipping '\''not a domain'\''" <<< "$out" || fail "invalid line not skipped"
+              grep -q "Skipping '\''2001:db8::1'\'': IPv6 entries are not supported" <<< "$out" || fail "IPv6 entry not skipped"
+              sudo iptables -S OUTPUT | grep -q -- "-d 10.99.0.0/16 -j ACCEPT" || fail "subnet rule missing"
+
+              echo "--- Private ranges blocked by default, whitelisted exception first"
+              rules=$(sudo iptables -S OUTPUT)
+              ! grep -qE -- "-d (172.16.0.0/12|192.168.0.0/16) -j ACCEPT" <<< "$rules" || fail "private range still allowed by default"
+              for r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
+                grep -q -- "-d $r -p tcp -j REJECT" <<< "$rules" || fail "private range $r not rejected"
+              done
+              exception=$(grep -n -- "-d 10.99.0.0/16 -j ACCEPT" <<< "$rules" | cut -d: -f1)
+              private_reject=$(grep -n -- "-d 10.0.0.0/8 -p tcp -j REJECT" <<< "$rules" | cut -d: -f1)
+              [ "$exception" -lt "$private_reject" ] || fail "whitelisted subnet comes after the private-range reject"
+
+              echo "--- Self-check"
+              grep -q "OK: non-whitelisted IP rejected" <<< "$out" || fail "self-check: non-whitelisted IP not rejected"
+              grep -q "OK: whitelisted domain reachable" <<< "$out" || fail "self-check: whitelisted domain not reachable"
+
+              echo "--- Reload is idempotent"
+              before=$(sudo iptables -S OUTPUT | wc -l)
+              sudo /usr/local/sbin/init-firewall.sh > /dev/null
+              after=$(sudo iptables -S OUTPUT | wc -l)
+              [ "$before" = "$after" ] || fail "rule count changed on reload ($before -> $after)"
+
+              echo "--- Allowed traffic"
+              allowed() { curl -sS -o /dev/null --max-time 10 --retry 2 "$1" || fail "$1 should be allowed"; echo "OK: allowed $1"; }
+              allowed https://dns.google
+              allowed https://1.1.1.1
+              allowed https://1.0.0.1
+              allowed http://1.0.0.1
+
+              echo "--- Blocked traffic (rejected locally, curl exit 7)"
+              blocked() {
+                rc=0; curl -sS -o /dev/null --max-time 10 "$1" 2>/dev/null || rc=$?
+                [ "$rc" = 7 ] || fail "$1 should be rejected (curl exit $rc, expected 7)"
+                echo "OK: rejected $1"
+              }
+              blocked http://1.1.1.1
+              blocked https://9.9.9.9
+              blocked https://example.com
+              blocked http://192.168.255.1
+              blocked http://172.16.255.1
+              blocked http://169.254.169.254
+              blocked telnet://10.255.255.1:22   # SSH is open to public hosts only
+
+              echo "--- IPv6"
+              sudo ip6tables -S OUTPUT | grep -q -- "-P OUTPUT DROP" || fail "IPv6 OUTPUT policy is not DROP"
+              sudo ip6tables -S OUTPUT | grep -q -- "-A OUTPUT -o lo -j ACCEPT" || fail "IPv6 loopback not allowed"
+            '
+          echo "PASS: firewall whitelist, port rules, REJECT, LAN block and IPv6 block work"
+
+      # Test the sudo policy (SUDO_ALLOWED_COMMANDS / SUDO_PASSWORD_HASH) through the
+      # real entrypoint. DIND_ENABLED=0 keeps the DinD variants from starting dockerd,
+      # which can't run nested on the runner without the vfs workaround below.
+      - name: Test sudo policy
+        run: |
+          echo "=== Testing sudo policy (${{ matrix.variant }}) ==="
+          IMAGE=claude-container:${{ matrix.variant }}-test
+
+          echo "--- Default: passwordless sudo"
+          docker run --rm -e SKIP_FIREWALL=1 -e DIND_ENABLED=0 "$IMAGE" \
+            bash -c 'sudo -n true && grep -qx full /var/lib/claude-container/sudo-mode'
+
+          echo "--- Restricted: allowlist + password (hash quoted as in an env file)"
+          HASH=$(openssl passwd -6 -salt citest testpass)
+          out=$(docker run --rm -e SKIP_FIREWALL=1 -e DIND_ENABLED=0 \
+            -e SUDO_ALLOWED_COMMANDS="/usr/bin/id, /usr/local/bin/init-firewall.sh" \
+            -e SUDO_PASSWORD_HASH="'${HASH}'" \
+            "$IMAGE" bash -c '
+              fail() { echo "FAIL: $*"; exit 1; }
+              [ "$(sudo -n /usr/bin/id -u)" = 0 ] || fail "allowed command should run as root without a password"
+              sudo -n true 2>/dev/null && fail "other commands should require a password"
+              echo wrongpass | sudo -S -p "" true 2>/dev/null && fail "wrong password accepted"
+              echo testpass | sudo -S -p "" true || fail "correct password rejected"
+              sudo -n /usr/local/bin/init-firewall.sh 2>/dev/null && fail "node-writable path should not be allowed"
+              sudo -n -l /usr/local/sbin/firewall-status >/dev/null || fail "firewall-status should always be allowed"
+              SUDO_ALLOWED_COMMANDS=/usr/bin/whoami sudo -n /usr/local/sbin/container-init | grep -q "already initialized" \
+                || fail "container-init re-run should be a no-op"
+              sudo -n /usr/bin/whoami 2>/dev/null && fail "policy changed by re-running container-init"
+              for f in /usr/local/sbin /usr/local/sbin/container-init /usr/local/sbin/init-firewall.sh \
+                       /usr/local/sbin/entrypoint.sh /etc/sudoers.d /var/lib/claude-container; do
+                [ -w "$f" ] && fail "$f is writable by node"
+              done
+              echo "ALL CHECKS PASSED"
+            ' 2>&1) || true
+          echo "$out"
+          grep -q "ALL CHECKS PASSED" <<< "$out" || { echo "FAIL: restricted sudo checks"; exit 1; }
+          grep -q "node can modify /usr/local/bin/init-firewall.sh" <<< "$out" \
+            || { echo "FAIL: node-writable command was not reported"; exit 1; }
+
+          if [[ "${{ matrix.variant }}" == *dind ]]; then
+            echo "--- DIND_ENABLED=0 does not start the Docker daemon"
+            out=$(docker run --rm -e SKIP_FIREWALL=1 -e DIND_ENABLED=0 "$IMAGE" \
+              bash -c 'pgrep dockerd && echo "FAIL: dockerd running" || echo "dockerd not running"' 2>&1)
+            echo "$out"
+            grep -q "DIND_ENABLED=0, not starting the Docker daemon" <<< "$out" && grep -q "^dockerd not running" <<< "$out" \
+              || { echo "FAIL: DIND_ENABLED=0 not honored"; exit 1; }
+          fi
+          echo "PASS: sudo policy is applied, enforced and can't be changed by the agent"
+
+      # Test that startup reports the firewall and sudo state actually in effect, above
+      # all when the firewall should be on but its rules could not be applied.
+      - name: Test security check warnings
+        run: |
+          echo "=== Testing security check (${{ matrix.variant }}) ==="
+          check() {
+            local name="$1" fw="$2" sudo="$3" out; shift 3
+            echo "--- $name"
+            out=$(docker run --rm -e DIND_ENABLED=0 "$@" claude-container:${{ matrix.variant }}-test true 2>&1)
+            sed -n '/^Security check:/,$p' <<< "$out"
+            grep -qF "$fw" <<< "$out" || { echo "$out"; echo "FAIL: expected '$fw'"; exit 1; }
+            grep -qF "$sudo" <<< "$out" || { echo "$out"; echo "FAIL: expected '$sudo'"; exit 1; }
+          }
+          NET="--cap-add=NET_ADMIN --cap-add=NET_RAW"
+          check "Firewall skipped, default sudo" "FIREWALL IS OFF" "SUDO IS UNRESTRICTED" -e SKIP_FIREWALL=1
+          check "Firewall on but no NET_ADMIN" "FIREWALL IS ENABLED BUT NOT ACTIVE" "SUDO IS UNRESTRICTED"
+          check "Firewall on, restricted sudo" "OK: firewall is active" "OK: sudo is restricted" \
+            $NET -e SUDO_ALLOWED_COMMANDS=none
+          check "Allowlisted shell" "OK: firewall is active" "UNRESTRICTED DESPITE THE SUDO SETTINGS" \
+            $NET -e SUDO_ALLOWED_COMMANDS=/bin/sh
+          echo "PASS: security check reports the actual firewall and sudo state"
+
       # Test Playwright (base + opencode share the playwright layer)
       - name: Test Playwright installation
         if: matrix.variant == 'base' || matrix.variant == 'opencode'
@@ -155,18 +309,93 @@ jobs:
 
           echo "=== All Vaadin Pro Key tests passed ==="
 
-      # Test OpenCode CLI is installed and runnable
+      # Test the OpenCode CLI is installed, that the entrypoint materialises the
+      # consolidated ./.opencode state folder, and that the V2 background server
+      # starts and stops.
+      #
+      # Runs the OpenCode entrypoint itself rather than /bin/bash, so the directory
+      # creation is exercised rather than simulated; entrypoint.sh is the OpenCode one
+      # in both variants. DIND_ENABLED=0 because its container-init would otherwise
+      # start dockerd in opencode-dind, which needs --privileged.
       - name: Test OpenCode installation
         if: matrix.variant == 'opencode' || matrix.variant == 'opencode-dind'
         run: |
           echo "=== Testing OpenCode CLI (${{ matrix.variant }}) ==="
-          docker run --rm --entrypoint /bin/bash \
+          docker run --rm --entrypoint /usr/local/bin/entrypoint.sh \
             -e SKIP_FIREWALL=1 \
-            claude-container:${{ matrix.variant }}-test -c "
-              command -v opencode || { echo 'opencode not found on PATH'; exit 1; }
+            -e DIND_ENABLED=0 \
+            claude-container:${{ matrix.variant }}-test \
+            bash -c '
+              set -e
+              command -v opencode || { echo "opencode not found on PATH"; exit 1; }
               opencode --version
-            "
-          echo "PASS: opencode CLI is installed"
+              case "$(opencode --version)" in
+                *" v2."*) echo "OK: V2 binary" ;;
+                *) echo "WARNING: not a V2 binary - $(opencode --version)" ;;
+              esac
+
+              echo "Checking the consolidated state folder..."
+              for d in config data state cache; do
+                test -d "/workspace/.opencode/$d" \
+                  || { echo "missing /workspace/.opencode/$d"; exit 1; }
+              done
+
+              echo "Checking the XDG directories point into it..."
+              test "$(readlink -f ~/.config/opencode)"      = /workspace/.opencode/config
+              test "$(readlink -f ~/.local/share/opencode)" = /workspace/.opencode/data
+              test "$(readlink -f ~/.local/state/opencode)" = /workspace/.opencode/state
+              test "$(readlink -f ~/.cache/opencode)"       = /workspace/.opencode/cache
+
+              echo "Checking opencode agrees..."
+              opencode debug paths
+              test "$(opencode debug paths | awk "/^db /{print \$2}")" \
+                 = /home/node/.local/share/opencode/opencode.db
+
+              echo "Starting the background server..."
+              opencode service start
+              opencode service status
+              test -f /workspace/.opencode/data/opencode.db \
+                || { echo "database was not created in the state folder"; exit 1; }
+              opencode service stop
+            '
+          echo "PASS: opencode CLI, state folder and background server all work"
+
+      # Test opencode launches when the OpenCode entrypoint never ran. This is how
+      # dev containers start the image (they replace the entrypoint with their own
+      # keep-alive command), and the case the step above cannot see: there the
+      # entrypoint has already created /workspace/.opencode/*. Without it the
+      # baked-in XDG symlinks dangle, and opencode must still start.
+      #
+      # Two cases: a writable workspace, where the launcher creates the state
+      # folder; and a read-only one, where it falls back to in-container dirs.
+      # `opencode debug paths` touches the state directories on startup, so it
+      # fails if they are unusable.
+      - name: Test OpenCode launches without the entrypoint
+        if: matrix.variant == 'opencode' || matrix.variant == 'opencode-dind'
+        run: |
+          echo "=== Testing opencode launch, entrypoint bypassed (${{ matrix.variant }}) ==="
+          check='
+            set -eo pipefail
+            opencode --version 2>&1 | tee /tmp/out
+            opencode debug paths 2>&1 | tee -a /tmp/out
+            if grep -qiE "error|ENOENT" /tmp/out; then
+              echo "opencode printed an error"; exit 1
+            fi
+          '
+
+          echo "--- writable /workspace"
+          docker run --rm --entrypoint /bin/bash -e SKIP_FIREWALL=1 \
+            claude-container:${{ matrix.variant }}-test -c "${check}
+              test -d /workspace/.opencode/data \
+                || { echo \"launcher did not create /workspace/.opencode/data\"; exit 1; }"
+
+          echo "--- read-only /workspace"
+          docker run --rm --entrypoint /bin/bash -e SKIP_FIREWALL=1 \
+            --tmpfs /workspace:ro \
+            claude-container:${{ matrix.variant }}-test -c "${check}
+              test -d ~/.local/share/opencode -a ! -L ~/.local/share/opencode \
+                || { echo \"launcher did not fall back to a local dir\"; exit 1; }"
+          echo "PASS: opencode launches without the entrypoint"
 
       # Test the Docker daemon starts and works inside the DinD variants.
       # Bypasses the DinD entrypoint (which also inits the firewall) and starts
@@ -222,9 +451,12 @@ jobs:
             '
           echo "PASS: playwright-cli is installed, skill present, browser launches"
 
-      # Test the optional SSH server: off without SSH_PUBLIC_KEY; with it, key
-      # login as node works on port 2222, password login is refused, and the
-      # session sees the container environment (JAVA_HOME, PATH, ...).
+      # Test the optional SSH server: off without SSH_PUBLIC_KEY; with it, sshd is
+      # started by container-init (also with the firewall on and sudo restricted),
+      # key login as node works on port 2222, the session sees the container env,
+      # and password login is refused even though SUDO_PASSWORD_HASH gives node a
+      # real password. The agent can't add keys, and sshd is not started at all if
+      # its configuration would allow anything but public key login.
       - name: Test optional SSH server
         if: matrix.variant == 'base' || matrix.variant == 'opencode'
         run: |
@@ -236,41 +468,76 @@ jobs:
           echo "PASS: sshd not running by default"
 
           ssh-keygen -t ed25519 -f /tmp/ci-ssh-key -N "" -q
+          ssh-keygen -t ed25519 -f /tmp/ci-ssh-key2 -N "" -q
+          ssh-keygen -t ed25519 -f /tmp/ci-ssh-agent-key -N "" -q
+          HASH=$(openssl passwd -6 -salt citest testpass)
+          # Two keys plus an invalid line; quoted as in an env file
+          KEYS="'$(cat /tmp/ci-ssh-key.pub)
+          not-a-key
+          $(cat /tmp/ci-ssh-key2.pub)'"
           docker run -d --name ssh-test \
-            -e SKIP_FIREWALL=1 \
-            -e SSH_PUBLIC_KEY="$(cat /tmp/ci-ssh-key.pub)" \
+            --cap-add=NET_ADMIN --cap-add=NET_RAW \
+            -e SUDO_ALLOWED_COMMANDS=none \
+            -e SUDO_PASSWORD_HASH="${HASH}" \
+            -e SSH_PUBLIC_KEY="${KEYS}" \
+            -e CI_MARKER=from-docker-run \
             -p 2222:2222 \
             "${IMAGE}" sleep infinity
           trap 'docker rm -f ssh-test >/dev/null' EXIT
 
           SSH_OPTS="-p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5"
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             ssh ${SSH_OPTS} -i /tmp/ci-ssh-key node@localhost true 2>/dev/null && break
             sleep 1
           done
+          docker logs ssh-test 2>&1 | sed -n '/Setting up SSH server/,/^$/p'
+          docker logs ssh-test 2>&1 | grep -q "not a valid public key" \
+            || { docker logs ssh-test; echo "FAIL: invalid key line not reported"; exit 1; }
 
-          echo "Test: authorized_keys permissions..."
-          docker exec ssh-test bash -c '
-            [ "$(stat -c %a /home/node/.ssh)" = 700 ] &&
-            [ "$(stat -c %a /home/node/.ssh/authorized_keys)" = 600 ] &&
-            [ "$(stat -c %U /home/node/.ssh/authorized_keys)" = node ]
-          ' || { docker logs ssh-test; exit 1; }
-          echo "PASS: ~/.ssh is 700, authorized_keys is 600 and owned by node"
-
-          echo "Test: key login works and session has the container env..."
-          ssh ${SSH_OPTS} -i /tmp/ci-ssh-key node@localhost '
-            set -e
-            [ "$(whoami)" = node ]
-            [ -n "${JAVA_HOME}" ] && java -version
-            [ "${SKIP_FIREWALL}" = 1 ]
-          ' || { docker logs ssh-test; exit 1; }
+          echo "Test: both keys log in, session has the container env..."
+          for key in /tmp/ci-ssh-key /tmp/ci-ssh-key2; do
+            ssh ${SSH_OPTS} -i "${key}" node@localhost '
+              set -e
+              [ "$(whoami)" = node ]
+              [ -n "${JAVA_HOME}" ] && java -version
+              [ "${CI_MARKER}" = from-docker-run ]
+              [ -z "${SUDO_PASSWORD_HASH:-}" ] && [ -z "${SSH_PUBLIC_KEY:-}" ]
+            ' || { docker logs ssh-test; echo "FAIL: key login with ${key}"; exit 1; }
+          done
           echo "PASS: key login as node works, container env is loaded"
 
-          echo "Test: password login is refused..."
-          if ssh ${SSH_OPTS} -o PubkeyAuthentication=no -o PreferredAuthentications=password node@localhost true; then
-            echo "password login unexpectedly succeeded"; exit 1
+          echo "Test: the server offers public key login only..."
+          # Ask with no credentials: sshd answers with every method it would accept
+          methods=$(ssh ${SSH_OPTS} -v -o PreferredAuthentications=none node@localhost true 2>&1 \
+            | sed -n 's/.*Authentications that can continue: //p' | head -1)
+          echo "Offered: ${methods}"
+          [ "${methods}" = publickey ] || { echo "FAIL: expected only publickey, got '${methods}'"; exit 1; }
+          if ssh ${SSH_OPTS} -o PubkeyAuthentication=no node@localhost true 2>/dev/null; then
+            echo "FAIL: login without a key succeeded"; exit 1
           fi
-          echo "PASS: password login refused"
+          echo "PASS: password and keyboard-interactive login are not offered"
+
+          echo "Test: the agent can't authorize its own keys..."
+          docker exec ssh-test bash -c '
+            set -e
+            [ "$(stat -c %U:%a /etc/ssh/authorized_keys/node)" = root:644 ]
+            ! [ -w /etc/ssh/authorized_keys/node ] && ! [ -w /etc/ssh/authorized_keys ]
+          ' || { echo "FAIL: authorized keys file is writable by node"; exit 1; }
+          docker exec ssh-test bash -c 'mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys' < /tmp/ci-ssh-agent-key.pub
+          if ssh ${SSH_OPTS} -i /tmp/ci-ssh-agent-key node@localhost true 2>/dev/null; then
+            echo "FAIL: key added to ~/.ssh/authorized_keys was accepted"; exit 1
+          fi
+          echo "PASS: only keys from SSH_PUBLIC_KEY are accepted"
+
+          echo "Test: sshd is not started if a drop-in re-enables passwords..."
+          out=$(docker run --rm -e SKIP_FIREWALL=1 -e SSH_PUBLIC_KEY="$(cat /tmp/ci-ssh-key.pub)" \
+            --entrypoint bash "${IMAGE}" -c '
+              printf "PasswordAuthentication yes\nAuthenticationMethods any\n" | sudo tee /etc/ssh/sshd_config.d/00-aaa.conf >/dev/null
+              /usr/local/sbin/entrypoint.sh bash -c "pgrep -x sshd && echo SSHD_RUNNING || echo SSHD_NOT_RUNNING"
+            ' 2>&1)
+          echo "$out" | sed -n '/Setting up SSH server/,/^$/p'
+          grep -q "^SSHD_NOT_RUNNING" <<< "$out" || { echo "$out"; echo "FAIL: sshd started with password login enabled"; exit 1; }
+          echo "PASS: sshd refuses to start unless public key is the only login method"
 
       # Build and push multi-platform images
       - name: Build and push

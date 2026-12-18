@@ -37,8 +37,6 @@
   "remoteUser": "node",
   "mounts": [
     "source=opencode-bashhistory-${devcontainerId},target=/commandhistory,type=volume",
-    "source=${localEnv:HOME}/.config/opencode,target=/home/node/.config/opencode,type=bind,consistency=cached",
-    "source=${localEnv:HOME}/.local/share/opencode,target=/home/node/.local/share/opencode,type=bind,consistency=cached",
     "source=opencode-docker-data-${devcontainerId},target=/var/lib/docker,type=volume"
   ],
   // Optional SSH access (set SSH_PUBLIC_KEY on the host): publish container port 2222.
@@ -64,5 +62,6 @@
   },
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=delegated",
   "workspaceFolder": "/workspace",
-  "postStartCommand": "sudo /usr/local/bin/init-firewall.sh && /usr/local/bin/setup-ssh.sh"
+  "waitFor": "postStartCommand",
+  "postStartCommand": "sudo -n /usr/local/sbin/container-init"
 }

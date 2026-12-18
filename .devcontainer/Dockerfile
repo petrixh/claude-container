@@ -119,22 +119,43 @@ RUN chown -R node:node /usr/local/lib/node_modules \
 RUN echo "node ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/node \
     && chmod 0440 /etc/sudoers.d/node
 
-# Optional SSH server (disabled unless SSH_PUBLIC_KEY is set at runtime, see
-# setup-ssh.sh). Listens on 2222, key-only auth, node user only. Host keys are
-# removed so each container generates its own on first start instead of every
-# container sharing the keys baked into the image.
+# Scripts that run as root live in /usr/local/sbin: /usr/local/bin is writable by
+# node (see above), so anything root runs from there could be replaced by the agent.
+# container-init narrows the sudo access above at container start if SUDO_* is set.
+COPY sudoers-container-init /etc/sudoers.d/container-init
+RUN chmod 0440 /etc/sudoers.d/container-init \
+    && mkdir -p /usr/local/sbin /usr/local/etc /var/lib/claude-container \
+    && chown root:root /usr/local/sbin /usr/local/etc /var/lib/claude-container \
+    && chmod 0755 /usr/local/sbin /usr/local/etc /var/lib/claude-container
+
+# Optional SSH server, started by container-init (via setup-ssh) only when
+# SSH_PUBLIC_KEY holds at least one valid key. Listens on 2222 for the node user,
+# public key login only: password and keyboard-interactive login are disabled,
+# so a sudo password (SUDO_PASSWORD_HASH) can't be used over SSH. The drop-in
+# sorts first because sshd keeps the first value it reads for each setting.
+# Authorized keys come only from SSH_PUBLIC_KEY, in a root-owned file, so the
+# agent can't add keys of its own. Host keys are removed so each container
+# generates its own on first start instead of sharing the ones in the image.
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-server \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/ssh/ssh_host_* \
     && printf '%s\n' \
+        '# Container SSH policy (see setup-ssh). Do not weaken: setup-ssh refuses to' \
+        '# start sshd unless public key is the only allowed login method.' \
         'Port 2222' \
+        'AuthorizedKeysFile /etc/ssh/authorized_keys/%u' \
+        'AuthenticationMethods publickey' \
+        'PubkeyAuthentication yes' \
         'PasswordAuthentication no' \
         'KbdInteractiveAuthentication no' \
+        'PermitEmptyPasswords no' \
         'PermitRootLogin no' \
         'AllowUsers node' \
-        > /etc/ssh/sshd_config.d/container.conf
-COPY setup-ssh.sh /usr/local/bin/setup-ssh.sh
-RUN chmod +x /usr/local/bin/setup-ssh.sh
+        > /etc/ssh/sshd_config.d/00-container.conf \
+    && mkdir -p /etc/ssh/authorized_keys \
+    && chmod 0755 /etc/ssh/authorized_keys
+COPY setup-ssh /usr/local/sbin/setup-ssh
+RUN chmod 0755 /usr/local/sbin/setup-ssh
 
 # Create directories for the node user
 RUN mkdir -p /home/node/.claude /home/node/.config/gh /commandhistory \
@@ -154,15 +175,15 @@ RUN sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master
 
 # Configure zsh with useful aliases
 RUN echo '\n# Claude Code aliases' >> /home/node/.zshrc \
-    && echo 'alias firewall-reload="sudo /usr/local/bin/init-firewall.sh"' >> /home/node/.zshrc \
-    && echo 'alias firewall-status="sudo iptables -L -n -v"' >> /home/node/.zshrc \
+    && echo 'alias firewall-reload="sudo /usr/local/sbin/init-firewall.sh"' >> /home/node/.zshrc \
+    && echo 'alias firewall-status="sudo /usr/local/sbin/firewall-status"' >> /home/node/.zshrc \
     && echo 'alias playwright-info="playwright-info"' >> /home/node/.zshrc \
     && echo '\n# History settings for persistent history' >> /home/node/.zshrc \
     && echo 'HISTFILE=/commandhistory/.zsh_history' >> /home/node/.zshrc \
     && echo 'HISTSIZE=10000' >> /home/node/.zshrc \
     && echo 'SAVEHIST=10000' >> /home/node/.zshrc \
-    # SSH logins don't inherit the container env; load the snapshot setup-ssh.sh writes
-    && echo '[[ -n "$SSH_CONNECTION" && -r ~/.container-env ]] && source ~/.container-env' >> /home/node/.zshenv
+    # SSH logins don't inherit the container env; load the snapshot setup-ssh writes
+    && echo '[[ -n "$SSH_CONNECTION" && -r /var/lib/claude-container/ssh-env ]] && source /var/lib/claude-container/ssh-env' >> /home/node/.zshenv
 
 # ========================================
 # BASE STAGE (Claude Code)
@@ -188,12 +209,16 @@ RUN if [ "${CLAUDE_CODE_VERSION}" = "latest" ]; then \
     fi \
     && ln -sf /home/node/.local/bin/claude /usr/local/bin/claude
 
-# Copy firewall, entrypoint, and helper scripts
-COPY init-firewall.sh /usr/local/bin/init-firewall.sh
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+# Copy firewall, entrypoint, and helper scripts. Root-run scripts go to the
+# root-owned /usr/local/sbin; the /usr/local/bin links keep the old paths working.
+COPY init-firewall.sh container-init firewall-status entrypoint.sh /usr/local/sbin/
 COPY playwright-info.sh /usr/local/bin/playwright-info
 COPY allowed-domains.conf /usr/local/etc/allowed-domains.conf
-RUN chmod +x /usr/local/bin/init-firewall.sh /usr/local/bin/entrypoint.sh /usr/local/bin/playwright-info
+RUN chmod 0755 /usr/local/sbin/init-firewall.sh /usr/local/sbin/container-init \
+               /usr/local/sbin/firewall-status /usr/local/sbin/entrypoint.sh \
+    && chmod +x /usr/local/bin/playwright-info \
+    && ln -sf /usr/local/sbin/init-firewall.sh /usr/local/bin/init-firewall.sh \
+    && ln -sf /usr/local/sbin/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 # Set working directory and ensure node user owns it
 RUN mkdir -p /workspace && chown node:node /workspace
@@ -203,7 +228,7 @@ WORKDIR /workspace
 USER node
 
 # Set entrypoint and default command
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/sbin/entrypoint.sh"]
 CMD ["/bin/zsh"]
 
 # ========================================
@@ -211,29 +236,84 @@ CMD ["/bin/zsh"]
 # ========================================
 FROM base-common AS opencode
 
-# OPENCODE_VERSION: pass "latest" (default) or a specific version like "1.14.33"
+# OPENCODE_CHANNEL: "v2" (default) or "v1". V2 and V1 ship from different
+# installer URLs; keeping this as a build arg means a V1 image is still one
+# build away. See OPENCODE_V2_UPGRADE.md.
+ARG OPENCODE_CHANNEL=v2
+# OPENCODE_VERSION: pass "latest" (default) or a specific version like "2.1.2"
 ARG OPENCODE_VERSION=latest
 ENV OPENCODE_VERSION=${OPENCODE_VERSION}
+
+# Keep a pinned image from replacing the binary this build just resolved.
+ENV OPENCODE_DISABLE_AUTOUPDATE=1
 
 USER root
 
 # Install OpenCode via the official bash installer.
-# Runs as `node` so the binary lands in /home/node/.opencode/bin/opencode,
-# then symlinked into /usr/local/bin for system-wide PATH availability.
+# Runs as `node` so the binary lands in /home/node/.opencode/bin/opencode.
+# /usr/local/bin/opencode is a launcher script (opencode-launcher.sh, copied
+# below) that puts it on PATH for every user and shell.
 # Tar is already provided by the node:trixie base image.
-RUN if [ "${OPENCODE_VERSION}" = "latest" ]; then \
-      su - node -c "curl -fsSL https://opencode.ai/install | bash"; \
+#
+# "latest" is resolved explicitly against the update API rather than left to the
+# installer. Early V2 scripts hardcoded the frozen `beta` channel and silently
+# built an old release; the current script reads `latest` itself, but resolving
+# here keeps that from regressing and logs the exact version baked in.
+#
+# --no-modify-path suppresses the installer's .zshrc PATH edit. The launcher in
+# /usr/local/bin is what puts opencode on PATH for every user and shell.
+RUN set -eu; \
+    if [ "${OPENCODE_CHANNEL}" = "v2" ]; then \
+      INSTALL_URL=https://opencode.ai/v2/install; \
+      CHANNEL_URL=https://opencode.ai/update/api/latest/cli/npm; \
     else \
-      su - node -c "curl -fsSL https://opencode.ai/install | bash -s -- --version ${OPENCODE_VERSION}"; \
-    fi \
-    && ln -sf /home/node/.opencode/bin/opencode /usr/local/bin/opencode
+      INSTALL_URL=https://opencode.ai/install; \
+      CHANNEL_URL=; \
+    fi; \
+    VERSION="${OPENCODE_VERSION}"; \
+    if [ "${VERSION}" = "latest" ] && [ -n "${CHANNEL_URL}" ]; then \
+      VERSION="$(curl -fsSL "${CHANNEL_URL}" | jq -r '.version')"; \
+      if [ -z "${VERSION}" ] || [ "${VERSION}" = "null" ]; then \
+        echo "Failed to resolve the latest opencode version from ${CHANNEL_URL}" >&2; \
+        exit 1; \
+      fi; \
+    fi; \
+    echo "Installing opencode ${VERSION} from ${INSTALL_URL}"; \
+    if [ "${VERSION}" = "latest" ]; then \
+      su - node -c "curl -fsSL ${INSTALL_URL} | bash -s -- --no-modify-path"; \
+    else \
+      su - node -c "curl -fsSL ${INSTALL_URL} | bash -s -- --no-modify-path --version ${VERSION}"; \
+    fi
 
-# Copy firewall, entrypoint, and helper scripts
-COPY init-firewall.sh /usr/local/bin/init-firewall.sh
-COPY entrypoint-opencode.sh /usr/local/bin/entrypoint.sh
+# Consolidate OpenCode's four XDG directories into a single .opencode folder in
+# the mounted project, so sessions, credentials and config travel with the code
+# and survive `docker system prune` and container rebuilds.
+#
+# The link targets are not created here: /workspace is a mount point, so anything
+# written to it at build time is shadowed once the bind mount lands. The symlinks
+# are dangling in the image by design. The opencode launcher creates the targets
+# on every launch (the entrypoint alone is not enough: dev containers and
+# `docker run --entrypoint` skip it).
+RUN su - node -c 'set -eu; \
+      rm -rf ~/.config/opencode ~/.local/share/opencode ~/.local/state/opencode ~/.cache/opencode; \
+      mkdir -p ~/.config ~/.local/share ~/.local/state ~/.cache; \
+      ln -s /workspace/.opencode/config ~/.config/opencode; \
+      ln -s /workspace/.opencode/data   ~/.local/share/opencode; \
+      ln -s /workspace/.opencode/state  ~/.local/state/opencode; \
+      ln -s /workspace/.opencode/cache  ~/.cache/opencode'
+
+# Copy firewall, entrypoint, and helper scripts. Root-run scripts go to the
+# root-owned /usr/local/sbin; the /usr/local/bin links keep the old paths working.
+COPY init-firewall.sh container-init firewall-status /usr/local/sbin/
+COPY entrypoint-opencode.sh /usr/local/sbin/entrypoint.sh
+COPY opencode-launcher.sh /usr/local/bin/opencode
 COPY playwright-info.sh /usr/local/bin/playwright-info
 COPY allowed-domains.conf /usr/local/etc/allowed-domains.conf
-RUN chmod +x /usr/local/bin/init-firewall.sh /usr/local/bin/entrypoint.sh /usr/local/bin/playwright-info
+RUN chmod 0755 /usr/local/sbin/init-firewall.sh /usr/local/sbin/container-init \
+               /usr/local/sbin/firewall-status /usr/local/sbin/entrypoint.sh \
+    && chmod +x /usr/local/bin/opencode /usr/local/bin/playwright-info \
+    && ln -sf /usr/local/sbin/init-firewall.sh /usr/local/bin/init-firewall.sh \
+    && ln -sf /usr/local/sbin/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 # Set working directory and ensure node user owns it
 RUN mkdir -p /workspace && chown node:node /workspace
@@ -243,7 +323,7 @@ WORKDIR /workspace
 USER node
 
 # Set entrypoint and default command
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/sbin/entrypoint.sh"]
 CMD ["/bin/zsh"]
 
 # ========================================
@@ -260,32 +340,27 @@ RUN chmod +x /usr/local/bin/install-docker.sh && /usr/local/bin/install-docker.s
 # Add node user to docker group
 RUN usermod -aG docker node
 
-# Copy scripts (including the DinD entrypoint)
-COPY init-firewall.sh /usr/local/bin/init-firewall.sh
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY entrypoint-dind.sh /usr/local/bin/entrypoint-dind.sh
-COPY playwright-info.sh /usr/local/bin/playwright-info
-COPY allowed-domains.conf /usr/local/etc/allowed-domains.conf
-RUN chmod +x /usr/local/bin/init-firewall.sh \
-             /usr/local/bin/entrypoint.sh \
-             /usr/local/bin/entrypoint-dind.sh \
-             /usr/local/bin/playwright-info
+# Copy the DinD entrypoint (other scripts were installed by the base stage).
+# container-init starts the Docker daemon unless DIND_ENABLED=0.
+COPY entrypoint-dind.sh /usr/local/sbin/entrypoint-dind.sh
+RUN chmod 0755 /usr/local/sbin/entrypoint-dind.sh \
+    && ln -sf /usr/local/sbin/entrypoint-dind.sh /usr/local/bin/entrypoint-dind.sh
 
 # Set working directory and ensure node user owns it
 RUN mkdir -p /workspace && chown node:node /workspace
 WORKDIR /workspace
 USER node
 
-ENTRYPOINT ["/usr/local/bin/entrypoint-dind.sh"]
+ENTRYPOINT ["/usr/local/sbin/entrypoint-dind.sh"]
 CMD ["/bin/zsh"]
 
 # ========================================
 # OPENCODE-DIND STAGE (OpenCode + Docker-in-Docker)
 # ========================================
 # Same Docker-in-Docker setup as the `dind` stage, but on top of the OpenCode
-# agent instead of Claude Code. The DinD entrypoint is agent-agnostic: it starts
-# dockerd, then execs /usr/local/bin/entrypoint.sh — which the opencode stage
-# already installed as the OpenCode entrypoint.
+# agent instead of Claude Code. The DinD entrypoint is agent-agnostic: it execs
+# /usr/local/sbin/entrypoint.sh — which the opencode stage already installed as
+# the OpenCode entrypoint — and container-init starts dockerd.
 FROM opencode AS opencode-dind
 
 USER root
@@ -298,12 +373,13 @@ RUN chmod +x /usr/local/bin/install-docker.sh && /usr/local/bin/install-docker.s
 RUN usermod -aG docker node
 
 # Copy the DinD entrypoint (other scripts were installed by the opencode stage,
-# whose entrypoint-opencode.sh already lives at /usr/local/bin/entrypoint.sh).
-COPY entrypoint-dind.sh /usr/local/bin/entrypoint-dind.sh
-RUN chmod +x /usr/local/bin/entrypoint-dind.sh
+# whose entrypoint-opencode.sh already lives at /usr/local/sbin/entrypoint.sh).
+COPY entrypoint-dind.sh /usr/local/sbin/entrypoint-dind.sh
+RUN chmod 0755 /usr/local/sbin/entrypoint-dind.sh \
+    && ln -sf /usr/local/sbin/entrypoint-dind.sh /usr/local/bin/entrypoint-dind.sh
 
 WORKDIR /workspace
 USER node
 
-ENTRYPOINT ["/usr/local/bin/entrypoint-dind.sh"]
+ENTRYPOINT ["/usr/local/sbin/entrypoint-dind.sh"]
 CMD ["/bin/zsh"]
