@@ -65,6 +65,13 @@ has_net_admin() {
     (( 16#$caps >> 12 & 1 ))
 }
 
+# Prints rw or ro if /home/node/.ssh is a mount, nothing otherwise
+ssh_dir_mount() {
+    # Fields: 5 = mount point, 6 = mount options. The last match is the topmost mount.
+    awk '$5 == "/home/node/.ssh" { mode = ($6 ~ /(^|,)ro(,|$)/) ? "ro" : "rw" }
+        END { if (mode) print mode }' /proc/self/mountinfo
+}
+
 # Report what is actually in effect, which can differ from what was configured.
 # Read-only, and also run on later calls, so the state can be checked at any time.
 security_check() {
@@ -98,25 +105,47 @@ security_check() {
             "$reason"
     fi
 
+    # Root can replace the SSH keys. setup-ssh keeps this file only when SSH is enabled.
+    local -a ssh_note=()
+    if [[ -f /etc/ssh/authorized_keys/node ]]; then
+        ssh_note=("SSH is enabled: the agent can also authorize its own SSH keys.")
+    fi
+
     # Being able to run a shell as root without a password is full access
     if runuser -u node -- sudo -n /bin/sh -c 'exit 0' &>/dev/null; then
         if [[ "$sudo_mode" == "restricted" ]]; then
             print_banner "WARNING: SUDO IS UNRESTRICTED DESPITE THE SUDO SETTINGS" \
                 "node can still run anything as root without a password, including turning" \
-                "the firewall off. Check SUDO_ALLOWED_COMMANDS for shells."
+                "the firewall off. Check SUDO_ALLOWED_COMMANDS for shells." \
+                "${ssh_note[@]}"
         else
             print_banner "WARNING: SUDO IS UNRESTRICTED" \
                 "The agent can run anything as root without a password, including turning" \
-                "the firewall off. Set SUDO_ALLOWED_COMMANDS and/or SUDO_PASSWORD_HASH to restrict it."
+                "the firewall off. Set SUDO_ALLOWED_COMMANDS and/or SUDO_PASSWORD_HASH to restrict it." \
+                "${ssh_note[@]}"
         fi
     # Docker access is root access: the policy can't contain an agent that can run containers
     elif id -nG node | grep -qw docker && [[ -S /var/run/docker.sock ]]; then
         print_banner "WARNING: SUDO IS RESTRICTED, BUT DOCKER GIVES ROOT ACCESS" \
             "node can use Docker (docker group), which is equivalent to root, so the sudo" \
-            "restrictions are advisory. DIND_ENABLED=0 disables the Docker daemon."
+            "restrictions are advisory. DIND_ENABLED=0 disables the Docker daemon." \
+            "${ssh_note[@]}"
     else
         echo "  OK: sudo is restricted"
     fi
+
+    # Only a warning: it can be deliberate, e.g. for git over SSH
+    case "$(ssh_dir_mount)" in
+        rw)
+            print_banner "WARNING: ~/.ssh IS A WRITABLE MOUNT" \
+                "If it is your host's ~/.ssh, the agent can read its private keys and add its own" \
+                "key to authorized_keys, which can let it log in to the host. Remove the mount."
+            ;;
+        ro)
+            print_banner "WARNING: ~/.ssh IS A MOUNT (READ-ONLY)" \
+                "If it is your host's ~/.ssh, the agent can read the private keys in it."
+            ;;
+    esac
     echo ""
 }
 

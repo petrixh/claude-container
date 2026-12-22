@@ -255,6 +255,39 @@ jobs:
             $NET -e SUDO_ALLOWED_COMMANDS=/bin/sh
           echo "PASS: security check reports the actual firewall and sudo state"
 
+          # Same, but with a string that must not appear in the output
+          check_not() {
+            local name="$1" unwanted="$2" out; shift 2
+            echo "--- $name"
+            out=$(docker run --rm -e DIND_ENABLED=0 -e SKIP_FIREWALL=1 "$@" claude-container:${{ matrix.variant }}-test true 2>&1)
+            sed -n '/^Security check:/,$p' <<< "$out"
+            grep -q '^Security check:' <<< "$out" || { echo "$out"; echo "FAIL: no security check"; exit 1; }
+            ! grep -qF "$unwanted" <<< "$out" || { echo "$out"; echo "FAIL: unexpected '$unwanted'"; exit 1; }
+          }
+          TMP=$(mktemp -d)
+          ssh-keygen -t ed25519 -f "$TMP/key" -N "" -q
+          mkdir "$TMP/dot-ssh"
+          KEY="SSH_PUBLIC_KEY=$(cat "$TMP/key.pub")"
+          SSH_NOTE="can also authorize its own SSH keys"
+          check "SSH on, default sudo" "SUDO IS UNRESTRICTED" "$SSH_NOTE" -e SKIP_FIREWALL=1 -e "$KEY"
+          check "SSH on, allowlisted shell" "UNRESTRICTED DESPITE THE SUDO SETTINGS" "$SSH_NOTE" \
+            -e SKIP_FIREWALL=1 -e "$KEY" -e SUDO_ALLOWED_COMMANDS=/bin/sh
+          case "${{ matrix.variant }}" in *dind)
+            # A dummy socket is enough: the check only looks for its presence
+            python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$TMP/docker.sock"
+            check "SSH on, restricted sudo, Docker" "DOCKER GIVES ROOT ACCESS" "$SSH_NOTE" \
+              -e SKIP_FIREWALL=1 -e "$KEY" -e SUDO_ALLOWED_COMMANDS=none -v "$TMP/docker.sock:/var/run/docker.sock"
+          esac
+          check_not "SSH on, restricted sudo" "$SSH_NOTE" -e "$KEY" -e SUDO_ALLOWED_COMMANDS=none
+          check_not "SSH off, default sudo" "$SSH_NOTE"
+          check_not "No ~/.ssh mount" "~/.ssh IS A"
+          check "Writable ~/.ssh mount" "~/.ssh IS A WRITABLE MOUNT" "OK: sudo is restricted" \
+            -e SKIP_FIREWALL=1 -e SUDO_ALLOWED_COMMANDS=none -v "$TMP/dot-ssh:/home/node/.ssh"
+          check "Read-only ~/.ssh mount" "~/.ssh IS A MOUNT (READ-ONLY)" "OK: sudo is restricted" \
+            -e SKIP_FIREWALL=1 -e SUDO_ALLOWED_COMMANDS=none -v "$TMP/dot-ssh:/home/node/.ssh:ro"
+          rm -rf "$TMP"
+          echo "PASS: security check reports the SSH risks"
+
       # Test Playwright (base + opencode share the playwright layer)
       - name: Test Playwright installation
         if: matrix.variant == 'base' || matrix.variant == 'opencode'

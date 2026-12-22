@@ -976,6 +976,10 @@ As its last step, startup checks what is actually in effect (not just what was c
 | `SUDO IS UNRESTRICTED` | `node` can run anything as root, including turning the firewall off |
 | `SUDO IS UNRESTRICTED DESPITE THE SUDO SETTINGS` | Sudo settings are present, but `node` can still get a root shell, e.g. because a shell is in `SUDO_ALLOWED_COMMANDS` |
 | `SUDO IS RESTRICTED, BUT DOCKER GIVES ROOT ACCESS` | `node` can use Docker, which is equivalent to root |
+| `~/.ssh IS A WRITABLE MOUNT` | `/home/node/.ssh` is mounted writable. If it is your host's `~/.ssh`, the agent can read its private keys and add a key that logs in to the host (see [SSH Access](#ssh-access)) |
+| `~/.ssh IS A MOUNT (READ-ONLY)` | As above, but the agent can only read the keys |
+
+With [SSH access](#ssh-access) enabled, the sudo and Docker warnings also say that the agent can authorize its own SSH keys. The `~/.ssh` check only covers a mount at exactly `/home/node/.ssh`, not a host `.ssh` mounted elsewhere or inside a mounted home folder.
 
 The container starts anyway. In dev containers the output is in the `postStartCommand` log, not in your terminal. To repeat the check at any time, run `sudo /usr/local/sbin/container-init`; it works under every sudo policy and changes nothing after the first run.
 
