@@ -139,7 +139,7 @@ then create a devcontainer file under `.devcontainer/devcontainer.json` with the
   "runArgs": [
     "--cap-add=NET_ADMIN",
     "--cap-add=NET_RAW",
-    "--env-file=.devcontainer/.env", //if desired to setup vars in a file instead, comment out containerEnv-entries if used
+    "--env-file=../.env", // outside the project, see below. If desired to setup vars in a file instead, comment out containerEnv-entries if used
     // "--publish=2222:2222", // optional SSH access when SSH_PUBLIC_KEY is set, change the first number for a different host port
     // "--volume=claude-ssh-host-keys:/etc/ssh/host_keys", // with SSH: keep the same host key when the container is rebuilt
   ],
@@ -206,7 +206,7 @@ then create a devcontainer file under `.devcontainer/devcontainer.json` with the
 }
 ```
 
-create an `.env` file under `.devcontainer` and add it to .gitignore immediately! Or create it somewhere else and map it at the top in the `runArgs` section. Inside the .env file look at `.env.example` or just copy paste: 
+create the `.env` file **next to your project folder, not inside it** (`../.env` seen from the project root). Only the project folder is mounted into the container, so the agent can't edit the file there, and it can't end up in a commit. Projects in the same parent folder share this file; to use a separate one, change the `--env-file` path in `runArgs`. If you already have a `.devcontainer/.env`, move it and update the path. Inside the .env file look at `.env.example` or just copy paste:
 
 ```
 # Claude Container Environment Variables
@@ -335,7 +335,7 @@ Clone your project under `/workspace`, `cd` into it, run `opencode` and use `/co
   "runArgs": [
     "--cap-add=NET_ADMIN",
     "--cap-add=NET_RAW",
-    "--env-file=.devcontainer/.env" // firewall and sudo settings go here too, see above
+    "--env-file=../.env" // next to the project folder, not inside it. Firewall and sudo settings go here too, see above
   ],
   "remoteUser": "node",
   "mounts": [
@@ -355,7 +355,6 @@ Here `.opencode` ends up in your project root, so **gitignore the runtime folder
 
 ```
 cat >> .gitignore <<'GITIGNORE'
-.devcontainer/.env
 m2-cache/
 .opencode/config/
 .opencode/data/
