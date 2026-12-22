@@ -135,6 +135,38 @@ RUN chmod 0440 /etc/sudoers.d/container-init \
     && chown root:root /usr/local/sbin /usr/local/etc /var/lib/claude-container \
     && chmod 0755 /usr/local/sbin /usr/local/etc /var/lib/claude-container
 
+# Optional SSH server, started by container-init (via setup-ssh) only when
+# SSH_PUBLIC_KEY holds at least one valid key. Listens on 2222 for the node user,
+# public key login only: password and keyboard-interactive login are disabled,
+# so a sudo password (SUDO_PASSWORD_HASH) can't be used over SSH. The drop-in
+# sorts first because sshd keeps the first value it reads for each setting.
+# Authorized keys come only from SSH_PUBLIC_KEY, in a root-owned file, so the
+# agent can't add keys of its own. Host keys are removed so each container
+# generates its own on first start instead of sharing the ones in the image. They
+# have their own directory so that a volume can keep them across containers.
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/ssh/ssh_host_* \
+    && printf '%s\n' \
+        '# Container SSH policy (see setup-ssh). Do not weaken: setup-ssh refuses to' \
+        '# start sshd unless public key is the only allowed login method.' \
+        'Port 2222' \
+        'HostKey /etc/ssh/host_keys/ssh_host_ed25519_key' \
+        'AuthorizedKeysFile /etc/ssh/authorized_keys/%u' \
+        'AuthenticationMethods publickey' \
+        'PubkeyAuthentication yes' \
+        'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' \
+        'PermitEmptyPasswords no' \
+        'PermitRootLogin no' \
+        'AllowUsers node' \
+        > /etc/ssh/sshd_config.d/00-container.conf \
+    && mkdir -p /etc/ssh/authorized_keys /etc/ssh/host_keys \
+    && chmod 0755 /etc/ssh/authorized_keys \
+    && chmod 0700 /etc/ssh/host_keys
+COPY setup-ssh /usr/local/sbin/setup-ssh
+RUN chmod 0755 /usr/local/sbin/setup-ssh
+
 # Create directories for the node user
 # ~/.cache/ms-playwright is where Playwright looks when PLAYWRIGHT_BROWSERS_PATH is not
 # set (e.g. in a `su - node` shell). Pointing it at the pre-installed browsers means they
@@ -167,7 +199,9 @@ RUN echo '\n# Claude Code aliases' >> /home/node/.zshrc \
     && echo '\n# History settings for persistent history' >> /home/node/.zshrc \
     && echo 'HISTFILE=/commandhistory/.zsh_history' >> /home/node/.zshrc \
     && echo 'HISTSIZE=10000' >> /home/node/.zshrc \
-    && echo 'SAVEHIST=10000' >> /home/node/.zshrc
+    && echo 'SAVEHIST=10000' >> /home/node/.zshrc \
+    # SSH logins don't inherit the container env; load the snapshot setup-ssh writes
+    && echo '[[ -n "$SSH_CONNECTION" && -r /var/lib/claude-container/ssh-env ]] && source /var/lib/claude-container/ssh-env' >> /home/node/.zshenv
 
 # ========================================
 # BASE STAGE (Claude Code)

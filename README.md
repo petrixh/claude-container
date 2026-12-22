@@ -66,6 +66,16 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 # Alternatively, mount a ~/.vaadin/proKey file into the container
 # VAADIN_PRO_KEY=your-pro-key-here
 
+# SSH public key (optional) - when set, an SSH server is started inside the
+# container on port 2222 for user "node". Public key login only: password login
+# is always disabled, also when SUDO_PASSWORD_HASH sets a password. Publish the
+# port with e.g. -p 2222:2222 and connect with: ssh -p 2222 node@localhost
+# To keep the same SSH host key when the container is recreated (no "host
+# identification has changed" warning), add: -v claude-ssh-host-keys:/etc/ssh/host_keys
+# Generate a key pair on Linux/macOS with:
+#   ssh-keygen -t ed25519 -f ~/.ssh/claude-container -N "" && cat ~/.ssh/claude-container.pub
+# SSH_PUBLIC_KEY=ssh-ed25519 AAAA... you@example.com
+
 # Node.js memory limit
 NODE_OPTIONS=--max-old-space-size=4096
 ```
@@ -75,6 +85,10 @@ For a first test the above config disables the firewall and leaves sudo unrestri
 * If you want to commit inside the container, you probably want to set the `GIT_USER` related params
 * If you want to use Vaadin commercial components, either set your `proKey` (just the value starting with `pro-`) in the environment variable, or later inside the container `mkdir -p ~/.vaadin && nano ~/.vaadin/proKey` and copy your entire prokey from a different system (or follow the browser process to sign in...)
 * `GH_TOKEN` is there if you want to use Github fine grained PATs for limited access to GH from within the container
+* (Optional) If you want to SSH into the container (e.g. from another machine or your IDE's remote-SSH), generate a key pair and put the public key in `SSH_PUBLIC_KEY`. One-liner for Linux/macOS that creates the key and prints the line to paste into `.env`:
+  ```
+  ssh-keygen -t ed25519 -f ~/.ssh/claude-container -N "" && echo "SSH_PUBLIC_KEY=$(cat ~/.ssh/claude-container.pub)"
+  ```
 * etc..
 
 
@@ -94,6 +108,14 @@ docker run -it --rm \
 # Firewall on and your own whitelist? Add this line to the command above:
 #  -v "$HOME/.config/claude-container:/etc/claude-container:ro" \
 ```
+
+(Optional) If you set `SSH_PUBLIC_KEY`, also publish the SSH port by adding `-p 2222:2222 \` to the command above (change the first number to use a different host port, e.g. when running several containers), and `-v claude-ssh-host-keys:/etc/ssh/host_keys \` to keep the same host key when the container is recreated. Then connect from the host with:
+
+```
+ssh -i ~/.ssh/claude-container -p 2222 node@localhost
+```
+
+See [SSH Access](#ssh-access) for details.
 
 
 Clone your projects under `/workspace`, run claude do stuff :) 
@@ -118,6 +140,8 @@ then create a devcontainer file under `.devcontainer/devcontainer.json` with the
     "--cap-add=NET_ADMIN",
     "--cap-add=NET_RAW",
     "--env-file=.devcontainer/.env", //if desired to setup vars in a file instead, comment out containerEnv-entries if used
+    // "--publish=2222:2222", // optional SSH access when SSH_PUBLIC_KEY is set, change the first number for a different host port
+    // "--volume=claude-ssh-host-keys:/etc/ssh/host_keys", // with SSH: keep the same host key when the container is rebuilt
   ],
 // If you want to bring env variables from your current environment to the devcontainer
   // "containerEnv": {
@@ -135,6 +159,7 @@ then create a devcontainer file under `.devcontainer/devcontainer.json` with the
   //   "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1",
   //   //"VAADIN_PRO_KEY": "${localEnv:VAADIN_PRO_KEY}",
   //   "NOTIFICATION_URL": "${localEnv:NOTIFICATION_URL}",
+  //   "SSH_PUBLIC_KEY": "${localEnv:SSH_PUBLIC_KEY}",
   // },
   "customizations": {
     "vscode": {
@@ -232,6 +257,16 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 # Vaadin Pro/Commercial key (for Charts, Board, Acceleration Kits, etc.)
 # Alternatively, mount a ~/.vaadin/proKey file into the container
 # VAADIN_PRO_KEY=your-pro-key-here
+
+# SSH public key (optional) - when set, an SSH server is started inside the
+# container on port 2222 for user "node". Public key login only: password login
+# is always disabled, also when SUDO_PASSWORD_HASH sets a password. Publish the
+# port with e.g. -p 2222:2222 and connect with: ssh -p 2222 node@localhost
+# To keep the same SSH host key when the container is recreated (no "host
+# identification has changed" warning), add: -v claude-ssh-host-keys:/etc/ssh/host_keys
+# Generate a key pair on Linux/macOS with:
+#   ssh-keygen -t ed25519 -f ~/.ssh/claude-container -N "" && cat ~/.ssh/claude-container.pub
+# SSH_PUBLIC_KEY=ssh-ed25519 AAAA... you@example.com
 
 # Node.js memory limit
 NODE_OPTIONS=--max-old-space-size=4096
@@ -946,6 +981,10 @@ As its last step, startup checks what is actually in effect (not just what was c
 | `SUDO IS UNRESTRICTED` | `node` can run anything as root, including turning the firewall off |
 | `SUDO IS UNRESTRICTED DESPITE THE SUDO SETTINGS` | Sudo settings are present, but `node` can still get a root shell, e.g. because a shell is in `SUDO_ALLOWED_COMMANDS` |
 | `SUDO IS RESTRICTED, BUT DOCKER GIVES ROOT ACCESS` | `node` can use Docker, which is equivalent to root |
+| `~/.ssh IS A WRITABLE MOUNT` | `/home/node/.ssh` is mounted writable. If it is your host's `~/.ssh`, the agent can read its private keys and add a key that logs in to the host (see [SSH Access](#ssh-access)) |
+| `~/.ssh IS A MOUNT (READ-ONLY)` | As above, but the agent can only read the keys |
+
+With [SSH access](#ssh-access) enabled, the sudo and Docker warnings also say that the agent can authorize its own SSH keys. The `~/.ssh` check only covers a mount at exactly `/home/node/.ssh`, not a host `.ssh` mounted elsewhere or inside a mounted home folder.
 
 The container starts anyway. In dev containers the output is in the `postStartCommand` log, not in your terminal. To repeat the check at any time, run `sudo /usr/local/sbin/container-init`; it works under every sudo policy and changes nothing after the first run.
 
@@ -1025,7 +1064,8 @@ Not allowed, but often needed. Most are in the file already, commented out:
 | For | Add |
 |-----|-----|
 | Vaadin commercial components | `maven.vaadin.com`, `tools.vaadin.com`, `vaadin.com`, `cdn.vaadin.com` |
-| Remote MCP servers | Their host, e.g. `mcp.vaadin.com` |
+| Vaadin docs MCP server | `mcp.vaadin.com` |
+| Other remote MCP servers | Their host, e.g. `mcp.example.com` |
 | OpenCode model catalog | `models.opencode.ai` |
 | Other LLM providers | Their API host, e.g. `api.openai.com` |
 | Gradle, Python | `plugins.gradle.org`, `services.gradle.org`; `pypi.org`, `files.pythonhosted.org` |
@@ -1176,6 +1216,7 @@ SUDO_ALLOWED_COMMANDS=/usr/local/sbin/init-firewall.sh,/usr/sbin/iptables -t nat
 | `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD` | Set to `1` to skip browser downloads (default: `1`, browsers are pre-installed) |
 | `NOTIFICATION_URL` | URL to POST notifications to when Claude is idle or needs permission (e.g., `https://ntfy.sh/your-topic`) |
 | `VAADIN_PRO_KEY` | Vaadin Pro/Commercial subscription key for commercial components (Charts, Board, etc.) and Acceleration Kits |
+| `SSH_PUBLIC_KEY` | Optional SSH public key(s), one per line. When set, sshd starts on container port 2222 with public key login only (no passwords) as `node` (see [SSH Access](#ssh-access)) |
 
 ## Notifications
 
@@ -1213,6 +1254,62 @@ You can manually add more hooks to `~/.claude/settings.json` for these events:
 | `TaskCompleted` (event) | A task was marked as completed |
 
 See the [Claude Code hooks documentation](https://docs.anthropic.com/en/docs/claude-code/hooks) for the full reference.
+
+## SSH Access
+
+All variants can optionally run an SSH server, so you can connect from another terminal, another machine, or an IDE's remote-SSH feature. It is **off by default** and only starts when `SSH_PUBLIC_KEY` is set.
+
+### Setup
+
+1. Generate a key pair on your host (Linux/macOS one-liner, prints the line to paste into `.env`):
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/claude-container -N "" && echo "SSH_PUBLIC_KEY=$(cat ~/.ssh/claude-container.pub)"
+   ```
+2. Add the printed `SSH_PUBLIC_KEY=...` line to your `.env` file (or pass it with `-e SSH_PUBLIC_KEY="$(cat ~/.ssh/claude-container.pub)"`).
+3. Publish the SSH port. The container always listens on **2222**; choose any host port:
+   ```bash
+   docker run -it --rm \
+     --cap-add=NET_ADMIN \
+     --cap-add=NET_RAW \
+     --env-file .env \
+     -v "$(pwd):/workspace" \
+     -p 2222:2222 \
+     -v claude-ssh-host-keys:/etc/ssh/host_keys \
+     claude-container:base
+   ```
+   With Docker Compose, uncomment the `# - "2222:2222"` line under the service's `ports:`. With the dev container configs, uncomment `"appPort"`.
+4. Connect:
+   ```bash
+   ssh -i ~/.ssh/claude-container -p 2222 node@localhost
+   ```
+
+### Details
+
+- **Public key login only**, as the `node` user. Password, keyboard-interactive and root logins are disabled, so the password set with [`SUDO_PASSWORD_HASH`](#setting-a-sudo-password) can't be used to log in over SSH. Before starting sshd, the container checks its effective configuration (`sshd -T`) and does not start it if any other login method could be possible.
+- `SSH_PUBLIC_KEY` may contain several keys separated by newlines; invalid lines are skipped with a warning. The keys are written to `/etc/ssh/authorized_keys/node`, which is owned by root, and only that file is used: keys in `~/.ssh/authorized_keys` are ignored. To change the keys, change `SSH_PUBLIC_KEY` and recreate the container.
+- **Restrict sudo to keep the agent from authorizing its own keys.** With a restricted [sudo policy](#sudo-policy), `node` can't change the key file or the sshd configuration. With the default unrestricted sudo, or any other route to root such as Docker access, the agent can change both.
+- **Why not mount an `authorized_keys` file read-only instead?** It would add little protection. Without root, the agent already can't write the key file. With root, it doesn't need to: it can point sshd at a different file. A mount also ties the container to a file on your host, and if it is ever mounted without `:ro`, changes made in the container land in that host file. `setup-ssh` rewrites `/etc/ssh/authorized_keys/node` at every start, so mounting over it is not supported.
+- **Never mount your host's `~/.ssh` writable into the container.** The agent could add its own key to your host's `authorized_keys` and, if your host runs an SSH server, log in to the **host**. A read-only mount still lets the agent read your private keys, so avoid that too.
+- sshd is started by `container-init` before the [sudo policy](#sudo-policy) is applied, so it works with restricted sudo too.
+- SSH sessions get the same environment as the container (`GH_TOKEN`, `CLAUDE_CONFIG_DIR`, `JAVA_HOME`, `PATH`, ...) and use zsh, so `claude`/`opencode`, `java`, `gh` etc. work as in `docker exec`.
+- **Running several containers:** give each one a different host port, e.g. `-p 2223:2222`, and connect with `ssh -p 2223 ...`.
+- **Keep the host key when the container is recreated.** The container's identity is the key in `/etc/ssh/host_keys`, generated at the first start with SSH enabled. Without a volume there, every new container has a new key and `ssh` refuses to connect until you run `ssh-keygen -R "[localhost]:2222"`. The Docker Compose and dev container configs already mount a volume. With `docker run`, add:
+  ```bash
+  -v claude-ssh-host-keys:/etc/ssh/host_keys
+  ```
+  - Containers sharing the volume share the identity. Use a different volume name for each container if you want to tell them apart.
+  - Use a named volume, not a host folder: the directory is made root-only at startup.
+  - An agent with root (the default sudo) can read the key and could impersonate the container. To replace it, remove the container and run `docker volume rm claude-ssh-host-keys`.
+- A `~/.ssh/config` entry saves typing the options:
+  ```
+  Host claude-container
+    HostName localhost
+    Port 2222
+    User node
+    IdentityFile ~/.ssh/claude-container
+  ```
+  Then just `ssh claude-container`.
+- The firewall only restricts **outbound** traffic, so it doesn't block incoming SSH. To accept connections from your own machine only, publish the port on loopback: `-p 127.0.0.1:2222:2222`.
 
 ## Vaadin Commercial Components
 
