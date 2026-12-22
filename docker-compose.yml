@@ -131,6 +131,56 @@ services:
     stdin_open: true
     tty: true
 
+  # === Podman variant (rootless, no privileged mode) ===
+  claude-podman:
+    build:
+      context: .devcontainer
+      dockerfile: Dockerfile
+      args:
+        TZ: ${TZ:-Europe/Helsinki}
+        CLAUDE_CODE_VERSION: latest
+        VARIANT: podman
+      target: podman
+    container_name: claude-container-podman
+    hostname: claude-dev-podman
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    # Rootless Podman creates user namespaces and mounts, which Docker blocks by default.
+    # Only root can use what systempaths opens up, so restrict sudo (see the README).
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+      - systempaths=unconfined
+    devices:
+      - /dev/net/tun
+    volumes:
+      - ${HOME}/.claude:/home/node/.claude:cached
+      - ./:/workspace:delegated
+      - claude-bashhistory:/commandhistory
+      - claude-podman-data:/home/node/.local/share/containers
+    environment:
+      - TZ=${TZ:-Europe/Helsinki}
+      - GH_TOKEN=${GH_TOKEN}
+      - GIT_USER_NAME=${GIT_USER_NAME:-}
+      - GIT_USER_EMAIL=${GIT_USER_EMAIL:-}
+      - NODE_OPTIONS=--max-old-space-size=4096
+      - CLAUDE_CONFIG_DIR=/home/node/.claude
+      - DEVCONTAINER=true
+      - VAADIN_PRO_KEY=${VAADIN_PRO_KEY:-}
+      - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
+      - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
+      - NOTIFICATION_URL=${NOTIFICATION_URL:-}
+      - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
+    ports:
+      - "9222:9222"
+      # Optional SSH access (set SSH_PUBLIC_KEY): uncomment to publish sshd.
+      # Change the host port (left side) when running several containers.
+      # - "2222:2222"
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+
   # === OpenCode variant (npm-installed sst/opencode, no DinD) ===
   opencode:
     build:
@@ -218,8 +268,59 @@ services:
     stdin_open: true
     tty: true
 
+  # === OpenCode Podman variant (rootless, no privileged mode) ===
+  opencode-podman:
+    build:
+      context: .devcontainer
+      dockerfile: Dockerfile
+      args:
+        TZ: ${TZ:-Europe/Helsinki}
+        OPENCODE_VERSION: latest
+        VARIANT: opencode-podman
+      target: opencode-podman
+    container_name: opencode-container-podman
+    hostname: opencode-dev-podman
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    # Rootless Podman creates user namespaces and mounts, which Docker blocks by default.
+    # Only root can use what systempaths opens up, so restrict sudo (see the README).
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+      - systempaths=unconfined
+    devices:
+      - /dev/net/tun
+    volumes:
+      # OpenCode state lives in ./.opencode inside the project, reached through the
+      # workspace mount below - no separate mount needed. See OPENCODE_V2_UPGRADE.md.
+      - ./:/workspace:delegated
+      - opencode-bashhistory:/commandhistory
+      - opencode-podman-data:/home/node/.local/share/containers
+    environment:
+      - TZ=${TZ:-Europe/Helsinki}
+      - GH_TOKEN=${GH_TOKEN}
+      - GIT_USER_NAME=${GIT_USER_NAME:-}
+      - GIT_USER_EMAIL=${GIT_USER_EMAIL:-}
+      - NODE_OPTIONS=--max-old-space-size=4096
+      - DEVCONTAINER=true
+      - VAADIN_PRO_KEY=${VAADIN_PRO_KEY:-}
+      - SUDO_ALLOWED_COMMANDS=${SUDO_ALLOWED_COMMANDS:-}
+      - SUDO_PASSWORD_HASH=${SUDO_PASSWORD_HASH:-}
+      - SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-}
+    ports:
+      - "9222:9222"
+      # Optional SSH access (set SSH_PUBLIC_KEY): uncomment to publish sshd.
+      # Change the host port (left side) when running several containers.
+      # - "2222:2222"
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+
 volumes:
   claude-bashhistory:
   claude-docker-data:
+  claude-podman-data:
   opencode-bashhistory:
   opencode-docker-data:
+  opencode-podman-data:

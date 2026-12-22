@@ -171,7 +171,8 @@ then create a devcontainer file under `.devcontainer/devcontainer.json` with the
       }
     }
   },
-// If you need docker inside the dev container, does open up options for the AI to do all kinds of things... 
+// If you need containers inside the dev container, consider the -podman image (see "Podman Usage" in the README).
+// This adds real Docker instead, does open up options for the AI to do all kinds of things...
 //  "features": {
 //    "ghcr.io/devcontainers/features/docker-in-docker:3": {
 //      "version": "latest",
@@ -285,7 +286,7 @@ To keep your devcontainer and workspace permanently separate change the `workspa
 
 # TL;DR - OpenCode instead of Claude Code
 
-Same setup as above with the `-opencode` image (`-opencode-dind` if you want Docker inside). What differs:
+Same setup as above with the `-opencode` image (`-opencode-podman` or `-opencode-dind` if you want containers inside). What differs:
 
 * No `dot-claude` folder. OpenCode V2 keeps **everything** (config, sessions, credentials, cache) in a `.opencode` folder inside whatever you mount at `/workspace`:
 
@@ -416,7 +417,7 @@ A Docker devcontainer for running Claude Code in a sandboxed environment with:
 - [Whitelist firewall](#firewall) for domains, IPs and subnets (default deny, LAN and IPv6 blocked)
 - Optional [sudo restrictions](#sudo-policy), so an agent can't turn the firewall off
 - Configurable Claude config directory for subscription authentication
-- Optional Docker-in-Docker (DinD) support for containerized development
+- Optional container support: [rootless Podman](#podman-usage), which works with the firewall and sudo restrictions, or Docker-in-Docker (DinD)
 
 ## Prerequisites
 
@@ -439,7 +440,8 @@ This repository provides Claude Code and OpenCode variants. The Claude Code vari
 |---------|------|--------|----------|-------------|
 | **`claude`** (base) ⭐ | 3.47GB | ❌ No | General Claude Code development | No Docker support |
 | **`claude-docker-host`** | 3.92GB | ✅ Via host | Docker development, testing | Requires host Docker |
-| **`claude-dind`** | 3.92GB | ✅ Isolated | Secure isolation, CI/CD | Firewall blocks Docker Hub |
+| **`claude-dind`** | 3.92GB | ✅ Isolated | CI/CD, full Docker compatibility | Privileged; its containers bypass the firewall |
+| **`claude-podman`** | ~3.6GB | ✅ Rootless Podman | Containers with the firewall and sudo restrictions in effect | Not everything Docker can do, see [Podman Usage](#podman-usage) |
 
 The OpenCode variants swap Claude Code for [OpenCode](https://opencode.ai) but share the
 same base (Java, Playwright, firewall, Playwright Agent CLI skill). They ship **OpenCode
@@ -449,7 +451,8 @@ changes, and [`OPENCODE_V2_UPGRADE.md`](OPENCODE_V2_UPGRADE.md) for the full ana
 | Variant | Docker | Best For | Limitations |
 |---------|--------|----------|-------------|
 | **`opencode`** | ❌ No | General OpenCode development | No Docker support |
-| **`opencode-dind`** | ✅ Isolated | OpenCode + isolated Docker daemon | Firewall blocks Docker Hub |
+| **`opencode-dind`** | ✅ Isolated | OpenCode + isolated Docker daemon | Privileged; its containers bypass the firewall |
+| **`opencode-podman`** | ✅ Rootless Podman | OpenCode + containers with the firewall and sudo restrictions in effect | Not everything Docker can do, see [Podman Usage](#podman-usage) |
 
 **Quick test of `opencode-dind`** — pull the published image and drop into a shell with a working, isolated Docker daemon:
 
@@ -468,7 +471,7 @@ docker run --rm alpine:latest echo "Hello from Docker-in-Docker"
 
 Notes:
 - `--privileged` + the `claude-docker-data` volume are required for the inner daemon — the volume gives `/var/lib/docker` a non-overlay backing filesystem, otherwise `overlay2` can't mount on an overlay-backed container rootfs.
-- `SKIP_FIREWALL=1` lets the daemon pull from Docker Hub. With the firewall on, Docker Hub's CDN domains are blocked (see [Known Limitations](#known-limitations-and-workarounds)); for real Docker development use the host-socket approach instead.
+- `SKIP_FIREWALL=1` makes sure the daemon can pull from Docker Hub. With the firewall on, some of its CDN domains can be blocked (see [Known Limitations](#known-limitations-and-workarounds)); for real Docker development use the host-socket approach instead.
 
 ### Quick Decision Guide
 
@@ -482,10 +485,13 @@ Notes:
 - You want to pull from Docker Hub
 - You want lower resource usage than DinD
 
+**Choose `claude-podman` if:**
+- You need containers, and the firewall and sudo restrictions should hold against the agent
+- You don't want to run a privileged container
+
 **Choose `claude-dind` if:**
-- You need complete isolation from host Docker
-- You're testing untrusted code
-- You're willing to work around firewall limitations
+- You need real Docker, separate from the host's Docker
+- You accept that the agent can get around the firewall and sudo restrictions
 
 ## Quick Start
 
@@ -509,7 +515,13 @@ docker pull alpine  # Works without firewall issues!
 ```bash
 docker compose up -d claude-dind
 docker compose exec claude-dind zsh
-# Note: Docker Hub pulls blocked by firewall - see Known Limitations
+```
+
+**Containers in a Locked-Down Environment (rootless Podman):**
+```bash
+docker compose up -d claude-podman
+docker compose exec claude-podman zsh
+docker run --rm alpine echo "Hello from Podman"  # docker is an alias for podman
 ```
 
 ### Build the Images
@@ -521,11 +533,17 @@ docker build -t claude-container:base --target base .devcontainer/
 # DinD variant (both claude-dind and claude-docker-host use this)
 docker build -t claude-container:dind --target dind .devcontainer/
 
+# Podman variant (rootless)
+docker build -t claude-container:podman --target podman .devcontainer/
+
 # OpenCode variant
 docker build -t claude-container:opencode --target opencode .devcontainer/
 
 # OpenCode DinD variant (isolated Docker daemon)
 docker build -t claude-container:opencode-dind --target opencode-dind .devcontainer/
+
+# OpenCode Podman variant (rootless)
+docker build -t claude-container:opencode-podman --target opencode-podman .devcontainer/
 ```
 
 ### Option 1: Docker Compose (Recommended)
@@ -548,11 +566,17 @@ docker compose up -d claude-dind && docker compose exec claude-dind zsh
 # DinD variant mounting host Docker socket
 docker compose up -d claude-docker-host && docker compose exec claude-docker-host zsh
 
+# Podman variant (rootless)
+docker compose up -d claude-podman && docker compose exec claude-podman zsh
+
 # OpenCode variant
 docker compose up -d opencode && docker compose exec opencode zsh
 
 # OpenCode DinD variant (separate Docker daemon)
 docker compose up -d opencode-dind && docker compose exec opencode-dind zsh
+
+# OpenCode Podman variant (rootless)
+docker compose up -d opencode-podman && docker compose exec opencode-podman zsh
 ```
 
 ### Option 2: Interactive Shell (Docker Run)
@@ -676,6 +700,14 @@ mv .devcontainer/devcontainer.json .devcontainer/devcontainer-base.json
 mv .devcontainer/devcontainer-dind.json .devcontainer/devcontainer.json
 ```
 
+### Podman Variant
+Same as above with `devcontainer-podman.json`, for [rootless Podman](#podman-usage):
+
+```bash
+devcontainer up --workspace-folder . \
+  --config .devcontainer/devcontainer-podman.json
+```
+
 ### OpenCode Variants
 Use the OpenCode configurations to run [OpenCode](https://opencode.ai) instead of Claude Code:
 
@@ -687,6 +719,10 @@ devcontainer up --workspace-folder . \
 # OpenCode with Docker-in-Docker (isolated daemon)
 devcontainer up --workspace-folder . \
   --config .devcontainer/devcontainer-opencode-dind.json
+
+# OpenCode with rootless Podman
+devcontainer up --workspace-folder . \
+  --config .devcontainer/devcontainer-opencode-podman.json
 ```
 
 ### OpenCode V2 in this container
@@ -798,7 +834,7 @@ docker build --target opencode \
 
 ## Docker-in-Docker Usage
 
-> **⚠️ Important:** The `claude-dind` variant's firewall blocks Docker Hub image pulls due to dynamic CDN domains. For Docker development with image pulling, use the `claude-docker-host` variant instead. See [Known Limitations](#known-limitations-and-workarounds) for details.
+> **⚠️ Important:** In the Docker variants, the firewall and sudo restrictions don't hold against the agent: Docker access is root access, and traffic of containers started in `claude-dind` isn't filtered by the firewall. Use [`claude-podman`](#podman-usage) if they should.
 
 ### When to Use Each Variant
 
@@ -824,9 +860,10 @@ docker build --target opencode \
 - ✅ Works without host Docker
 - ⚠️  Requires privileged mode
 - ⚠️  Higher resource usage (+100-200MB RAM)
-- ⚠️  Docker Hub pulls blocked by firewall
+- ⚠️  Containers bypass the firewall
+- ⚠️  Docker Hub pulls can fail with the firewall on (see below)
 - ⚠️  Slower startup (~8 seconds)
-- Use when: You need isolated Docker or untrusted code testing
+- Use when: You need real Docker, separate from the host's
 
 ### Testing Docker Inside Container
 
@@ -838,7 +875,7 @@ docker compose exec claude-dind zsh
 docker version
 docker compose version
 
-# Note: Docker Hub image pulls may be blocked by firewall
+# Note: Docker Hub image pulls can fail with the firewall on
 # See "Known Limitations" section below for workarounds
 ```
 
@@ -846,7 +883,7 @@ docker compose version
 
 #### Docker Hub Image Pulls with Firewall
 
-**Issue:** Docker Hub now uses Cloudflare R2 storage with dynamic subdomains that cannot be whitelisted by domain name. Image pulls fail when the firewall is enabled.
+**Issue:** Docker Hub serves images from several CDNs. `production.cloudfront.docker.com` and `production.cloudflare.docker.com` are whitelisted, but it can also use Cloudflare R2 storage with dynamic subdomains, which can't be. CDN addresses also change, while the firewall resolves them only when it loads. Pulls can therefore fail when the firewall is enabled. In that case, first try `firewall-reload`.
 
 **Symptoms:**
 ```
@@ -888,7 +925,14 @@ docker pull node:20
 docker images  # Images available immediately
 ```
 
-**Option 4: Use Local/Private Registry**
+**Option 4: Use Google's Docker Hub Mirror**
+
+Add `mirror.gcr.io` to your [whitelist](#customizing-the-domain-whitelist). It has the popular Docker Hub images; official ones are under `library/`:
+```bash
+docker pull mirror.gcr.io/library/alpine
+```
+
+**Option 5: Use Local/Private Registry**
 
 Add a registry with known domain names to your [whitelist](#customizing-the-domain-whitelist), e.g. `registry.mycompany.com`, then:
 ```bash
@@ -896,7 +940,7 @@ firewall-reload
 docker pull registry.mycompany.com/myimage:latest
 ```
 
-**Option 5: Build Images Locally**
+**Option 6: Build Images Locally**
 
 Build images inside the container without pulling from Docker Hub:
 ```bash
@@ -910,6 +954,43 @@ EOF
 docker build -t myapp:latest .
 docker run myapp:latest
 ```
+
+## Podman Usage
+
+The Podman variants (`claude-podman`, `opencode-podman`) run containers with [rootless Podman](https://podman.io): as the `node` user, without a root daemon and without `--privileged`. Unlike with Docker, the [firewall and sudo restrictions](#security-firewall-and-sudo) stay in effect:
+
+| | `claude-podman` | `claude-dind` | `claude-docker-host` |
+|---|---|---|---|
+| Firewall applies to the containers | ✅ Yes | ❌ No | ❌ No |
+| Sudo restrictions hold | ✅ Yes | ❌ No, Docker access is root access | ❌ No, and it is root on the host |
+| Runs without `--privileged` | ✅ Yes | ❌ No | ✅ Yes |
+
+```bash
+docker run -it --rm \
+  --cap-add=NET_ADMIN \
+  --cap-add=NET_RAW \
+  --security-opt seccomp=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
+  --device /dev/net/tun \
+  --env-file .env \
+  -v claude-podman-data:/home/node/.local/share/containers \
+  -v "./dot-claude:/home/node/.claude" \
+  -v "./workspace:/workspace" \
+  ghcr.io/petrixh/claude-container-podman:latest
+```
+
+Inside, use `podman`, or `docker`, which runs the same thing. `docker compose` works through `podman-compose`. Podman also provides the Docker API at `DOCKER_HOST`, so tools like Testcontainers work without extra settings.
+
+**Restrict sudo.** The four extra flags let `node` create containers, but they also remove protections that matter once the agent is root. With unrestricted sudo (the default), `systempaths=unconfined` lets it change the host's kernel settings and so take over the Docker host. The [startup check](#startup-security-check) warns about this. See [Locked-Down Setup](#locked-down-setup).
+
+**Limitations:**
+
+- Memory and CPU limits (`docker run -m`) are ignored.
+- `docker run --privileged` only works together with `--network host`. Neither gives access outside the container.
+- `docker compose` is `podman-compose`, which doesn't support every Compose feature. There is no `docker buildx`; `docker build` uses Podman's own builder.
+- Docker Hub pulls can fail with the firewall on, see [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall).
+- Don't add `podman` or `docker` to `SUDO_ALLOWED_COMMANDS`: run as root, they give root access.
 
 ## Security: Firewall and Sudo
 
@@ -955,6 +1036,8 @@ The firewall only holds against the agent itself if sudo is restricted too.
      ghcr.io/petrixh/claude-container:latest
    ```
 
+   If the agent needs containers, use the [Podman image and flags](#podman-usage). The Docker variants give it root access.
+
 4. Check that startup ends with:
 
    ```
@@ -981,6 +1064,8 @@ As its last step, startup checks what is actually in effect (not just what was c
 
 With [SSH access](#ssh-access) enabled, the sudo and Docker warnings also say that the agent can authorize its own SSH keys. The `~/.ssh` check only covers a mount at exactly `/home/node/.ssh`, not a host `.ssh` mounted elsewhere or inside a mounted home folder.
 
+With `systempaths=unconfined` (needed by the [Podman variants](#podman-usage)) or `--privileged`, the sudo warnings also say that root can change the host's kernel settings.
+
 The container starts anyway. In dev containers the output is in the `postStartCommand` log, not in your terminal. To repeat the check at any time, run `sudo /usr/local/sbin/container-init`; it works under every sudo policy and changes nothing after the first run.
 
 ### Firewall
@@ -989,6 +1074,7 @@ The container starts anyway. In dev containers the output is in the `postStartCo
 - All outbound IPv6 traffic is blocked, except loopback.
 - LAN and other private ranges are blocked by default (see [LAN and Docker Host Access](#lan-and-docker-host-access)).
 - Always allowed: loopback, DNS (port 53, to any resolver), outbound SSH (port 22) to public hosts and, in the DinD variants, the containers of the Docker daemon running inside the container (`docker0` and `br-*` bridges).
+- Containers started with [Podman](#podman-usage) are covered by the same rules. Traffic of containers started in the DinD variants is not filtered.
 - Domains are resolved once, when the firewall loads. If a domain's IPs change (common with CDNs), run `firewall-reload`.
 
 #### Customizing the Domain Whitelist
@@ -1051,7 +1137,7 @@ The full list is in [`allowed-domains.conf`](.devcontainer/allowed-domains.conf)
 - Claude API, login and updates (`api.anthropic.com`, `claude.ai`, ...)
 - NPM registry, Maven Central, GitHub
 - Playwright browser downloads, VS Code marketplace
-- Docker Hub's fixed hosts (image pulls still fail, see [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall))
+- Docker Hub's fixed hosts (image pulls can still fail, see [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall))
 - `opencode.ai` (OpenCode login, and the inference endpoint of its free models)
 
 Not allowed, but often needed. Most are in the file already, commented out:
@@ -1183,12 +1269,13 @@ SUDO_ALLOWED_COMMANDS=/usr/local/sbin/init-firewall.sh,/usr/sbin/iptables -t nat
 
 #### How It Works
 
-- At container start, `container-init` (run as root by the entrypoint, or by `postStartCommand` in the dev containers) starts the Docker daemon (DinD), loads the firewall, installs the sudo policy, then runs the [security check](#startup-security-check). It does this once per container start: calling it again later only repeats the check, so the agent can't re-run it with its own settings.
+- At container start, `container-init` (run as root by the entrypoint, or by `postStartCommand` in the dev containers) starts the Docker daemon (DinD) or prepares Podman, loads the firewall, installs the sudo policy, then runs the [security check](#startup-security-check). It does this once per container start: calling it again later only repeats the check, so the agent can't re-run it with its own settings.
 - Scripts that run as root live in the root-owned `/usr/local/sbin`. `/usr/local/bin` is writable by `node`, so the old paths there are only links kept for compatibility. Point your own configs at `/usr/local/sbin/...`.
 
 ### Security Limits
 
-- **Docker access is root access.** In the DinD variants `node` is in the `docker` group and can run privileged containers. Set `DIND_ENABLED=0` to not start the Docker daemon. In the `claude-docker-host` variant the host's Docker socket is mounted, which is root on the host.
+- **Docker access is root access.** In the DinD variants `node` is in the `docker` group and can run privileged containers. Set `DIND_ENABLED=0` to not start the Docker daemon. In the `claude-docker-host` variant the host's Docker socket is mounted, which is root on the host. The [Podman variants](#podman-usage) don't have this problem.
+- **Kernel attack surface in the Podman variants.** They run without Docker's seccomp and AppArmor profiles, so the agent can reach more of the host's kernel, and a kernel vulnerability is easier to exploit than in the base variant.
 - **The container configuration itself.** If your `devcontainer.json` or `.env` lives inside the workspace, the agent can edit it, and the changes apply on the next rebuild. Keep them outside the workspace, or review changes to them.
 - **Whitelisted hosts are fully reachable.** Data can leave through any of them, for example through a push to GitHub.
 
@@ -1206,7 +1293,7 @@ SUDO_ALLOWED_COMMANDS=/usr/local/sbin/init-firewall.sh,/usr/sbin/iptables -t nat
 | `SUDO_ALLOWED_COMMANDS` | Commands `node` may run with sudo without a password, or `none` (see [Sudo Policy](#sudo-policy)) |
 | `SUDO_PASSWORD_HASH` | Hash from `openssl passwd -6`; all other sudo commands then require that password (see [Sudo Policy](#sudo-policy)) |
 | `DIND_ENABLED` | DinD variants: set to `0` to not start the Docker daemon (default: `1`). Docker access is equivalent to root |
-| `DOCKER_HOST` | Docker daemon socket (default: `unix:///var/run/docker.sock`) |
+| `DOCKER_HOST` | Docker daemon socket (default: `unix:///var/run/docker.sock`; Podman variants: `unix:///run/user/1000/podman/podman.sock`) |
 | `PLAYWRIGHT_BROWSERS_PATH` | Path to pre-installed Playwright browsers (default: `/opt/playwright-browsers`) |
 | `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD` | Set to `1` to skip browser downloads (default: `1`, browsers are pre-installed) |
 | `NOTIFICATION_URL` | URL to POST notifications to when Claude is idle or needs permission (e.g., `https://ntfy.sh/your-topic`) |
@@ -1462,7 +1549,7 @@ Remote debugging exposes browser internals. Only enable when needed and do not e
 
 ### Docker Hub Pulls Fail in DinD
 
-The firewall blocks Docker Hub's image storage. See [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall) for workarounds.
+The firewall can block Docker Hub's image storage. See [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall) for workarounds.
 
 ### Docker Daemon Fails to Start
 
@@ -1485,6 +1572,16 @@ docker run --rm --privileged \
   --cap-add=NET_RAW \
   --cap-add=SYS_ADMIN \
   claude-container:dind
+```
+
+### Podman Can't Run Containers
+
+If startup prints `Podman can't run containers`, a flag from [Podman Usage](#podman-usage) is usually missing; the message includes Podman's own error.
+
+Ubuntu 23.10 and later restrict user namespaces with AppArmor. If all flags are set and it still fails on such a host, check whether this is the cause by lifting the restriction on the host until the next reboot:
+
+```bash
+sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
 ```
 
 ### Connection Refused or a Domain Is Blocked
@@ -1533,6 +1630,9 @@ docker compose build --no-cache claude
 # Docker Compose (DinD variants)
 docker compose build --no-cache claude-dind
 docker compose build --no-cache claude-docker-host
+
+# Docker Compose (Podman variant)
+docker compose build --no-cache claude-podman
 
 # Docker directly
 docker build --no-cache -t claude-container:base --target base .devcontainer/

@@ -75,7 +75,7 @@ jobs:
       # shouldn't take down the otherwise-healthy base and dind builds.
       fail-fast: false
       matrix:
-        variant: [base, dind, opencode, opencode-dind]
+        variant: [base, dind, podman, opencode, opencode-dind, opencode-podman]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -86,10 +86,14 @@ jobs:
             image_suffix: ""
           - variant: dind
             image_suffix: "-dind"
+          - variant: podman
+            image_suffix: "-podman"
           - variant: opencode
             image_suffix: "-opencode"
           - variant: opencode-dind
             image_suffix: "-opencode-dind"
+          - variant: opencode-podman
+            image_suffix: "-opencode-podman"
 
     steps:
       - name: Checkout repository
@@ -125,7 +129,7 @@ jobs:
           cache-from: type=gha,scope=base-common-${{ matrix.arch }}
 
       # Test the JDK: every variant inherits Java from the base-common stage,
-      # so this runs for all four and catches a broken JAVA_HOME symlink too.
+      # so this runs for all of them and catches a broken JAVA_HOME symlink too.
       - name: Test Java installation
         run: |
           echo "=== Testing Java (${{ matrix.variant }}) ==="
@@ -390,7 +394,7 @@ jobs:
       # in both variants. DIND_ENABLED=0 because its container-init would otherwise
       # start dockerd in opencode-dind, which needs --privileged.
       - name: Test OpenCode installation
-        if: matrix.variant == 'opencode' || matrix.variant == 'opencode-dind'
+        if: startsWith(matrix.variant, 'opencode')
         run: |
           echo "=== Testing OpenCode CLI (${{ matrix.variant }}) ==="
           docker run --rm --entrypoint /usr/local/bin/entrypoint.sh \
@@ -443,7 +447,7 @@ jobs:
       # `opencode debug paths` touches the state directories on startup, so it
       # fails if they are unusable.
       - name: Test OpenCode launches without the entrypoint
-        if: matrix.variant == 'opencode' || matrix.variant == 'opencode-dind'
+        if: startsWith(matrix.variant, 'opencode')
         run: |
           echo "=== Testing opencode launch, entrypoint bypassed (${{ matrix.variant }}) ==="
           check='
@@ -496,6 +500,89 @@ jobs:
               docker version
             '
           echo "PASS: dockerd starts and responds"
+
+      # Test rootless Podman with the firewall on and sudo restricted: containers, builds,
+      # compose and the Docker API work, their traffic is filtered too, and they give the
+      # agent no way to become root in the outer container. Docker Hub pulls are blocked by
+      # the firewall, so the image comes from the runner.
+      - name: Test rootless Podman
+        if: endsWith(matrix.variant, 'podman')
+        run: |
+          echo "=== Testing rootless Podman (${{ matrix.variant }}) ==="
+          DIR="${RUNNER_TEMP}/podman-test"
+          mkdir -p "${DIR}/conf"
+          docker pull -q alpine:latest
+          docker save alpine:latest -o "${DIR}/alpine.tar"
+          echo "dns.google" > "${DIR}/conf/allowed-domains.conf"
+          cat > "${DIR}/Dockerfile" <<'EOF'
+          FROM alpine
+          RUN echo built > /result
+          CMD ["cat", "/result"]
+          EOF
+          cat > "${DIR}/compose.yml" <<'EOF'
+          services:
+            web:
+              image: docker.io/library/alpine:latest
+              command: sh -c 'echo compose-ok > /tmp/index.html && nc -lk -p 80 -e cat /tmp/index.html'
+            client:
+              image: docker.io/library/alpine:latest
+              command: sh -c 'sleep 3; nc -w 3 web 80 < /dev/null'
+              depends_on: [web]
+          EOF
+          cat > "${DIR}/test.sh" <<'EOF'
+          fail() { echo "FAIL: $*"; exit 1; }
+          podman load -qi /test/alpine.tar || fail "podman load"
+
+          echo "--- Containers, builds, compose and the Docker API"
+          [ "$(podman info --format '{{.Store.GraphDriverName}}')" = overlay ] || fail "not using overlay storage"
+          [ "$(docker run --rm alpine id -u)" = 0 ] || fail "docker run"
+          docker build -q -t built -f /test/Dockerfile /test || fail "docker build"
+          [ "$(docker run --rm built)" = built ] || fail "running the built image"
+          mkdir -p ~/compose-test && cd ~/compose-test && cp /test/compose.yml .
+          timeout 60 docker compose up -d || fail "docker compose up"
+          for i in $(seq 1 15); do docker compose logs client 2>&1 | grep -q compose-ok && break; sleep 1; done
+          docker compose logs client 2>&1 | grep -q compose-ok || fail "compose services can't reach each other"
+          [ "$(curl -sS --unix-socket "${DOCKER_HOST#unix://}" http://d/_ping)" = OK ] || fail "Docker API"
+
+          echo "--- The firewall applies to containers"
+          podman network create test-net > /dev/null || fail "network create"
+          for net in pasta test-net host; do
+            podman run --rm --network "$net" alpine wget -q -T 10 -O /dev/null https://dns.google || fail "whitelisted host blocked ($net)"
+            out=$(podman run --rm --network "$net" alpine wget -q -T 10 -O /dev/null http://9.9.9.9 2>&1) && fail "firewall bypassed ($net)"
+            grep -q "Connection refused" <<< "$out" || fail "expected a refused connection ($net), got: $out"
+          done
+
+          echo "--- Containers don't give root access"
+          sudo -n true 2>/dev/null && fail "sudo is not restricted"
+          root_in_container() { podman run --rm --privileged --network host --pid host -v /:/host alpine chroot /host "$@"; }
+          root_in_container /usr/bin/id || fail "privileged container did not run, so the checks below prove nothing"
+          root_in_container /usr/sbin/iptables -F OUTPUT && fail "container can change the firewall"
+          root_in_container /bin/cat /etc/shadow && fail "container can read root's files"
+          root_in_container /bin/sh -c 'echo "node ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/test' && fail "container can change the sudo policy"
+          root_in_container /bin/sh -c 'cat /proc/sys/kernel/core_pattern > /proc/sys/kernel/core_pattern' && fail "container can change host kernel settings"
+
+          sudo -n /usr/local/sbin/container-init | tee /tmp/check
+          grep -q "OK: firewall is active" /tmp/check && grep -q "OK: sudo is restricted" /tmp/check || fail "security check"
+          echo "ALL CHECKS PASSED"
+          EOF
+          chmod -R a+rX "${DIR}"
+          out=$(docker run --rm \
+            --cap-add=NET_ADMIN --cap-add=NET_RAW \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            --security-opt systempaths=unconfined \
+            --device /dev/net/tun \
+            -e SUDO_ALLOWED_COMMANDS=none \
+            -v "${DIR}:/test:ro" \
+            -v "${DIR}/conf:/etc/claude-container:ro" \
+            claude-container:${{ matrix.variant }}-test bash /test/test.sh 2>&1) || true
+          echo "$out"
+          grep -q "ALL CHECKS PASSED" <<< "$out" || { echo "FAIL: rootless Podman checks"; exit 1; }
+
+          echo "--- Missing flags are reported"
+          out=$(docker run --rm -e SKIP_FIREWALL=1 claude-container:${{ matrix.variant }}-test true 2>&1)
+          grep -q "Podman can't run containers" <<< "$out" || { echo "$out"; echo "FAIL: no warning"; exit 1; }
+          echo "PASS: Podman works, is covered by the firewall and gives no root access"
 
       # Test that Playwright and the Agent CLI use the browsers baked into the image.
       # They fail in two ways: not finding the browsers (and downloading them again), or
@@ -707,10 +794,14 @@ jobs:
             image_suffix: ""
           - variant: dind
             image_suffix: "-dind"
+          - variant: podman
+            image_suffix: "-podman"
           - variant: opencode
             image_suffix: "-opencode"
           - variant: opencode-dind
             image_suffix: "-opencode-dind"
+          - variant: opencode-podman
+            image_suffix: "-opencode-podman"
     steps:
       # The result only exists if the test job passed, so these fail if it didn't.
       - name: Check that amd64 passed

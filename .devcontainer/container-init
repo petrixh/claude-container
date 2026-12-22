@@ -1,9 +1,9 @@
 #!/bin/bash
 # Privileged container setup, run as root via sudo by the entrypoint (or a devcontainer
-# postStartCommand): starts the Docker daemon (DinD), loads the firewall, starts the
-# optional SSH server and applies the sudo policy, then checks that they took effect. Runs once per container start; later
-# calls only repeat the check, so the agent cannot re-run it with its own environment to
-# change the policy.
+# postStartCommand): starts the Docker daemon (DinD) or prepares rootless Podman, loads
+# the firewall, starts the optional SSH server and applies the sudo policy, then checks
+# that they took effect. Runs once per container start; later calls only repeat the
+# check, so the agent cannot re-run it with its own environment to change the policy.
 #
 # Settings (passed through sudo via env_keep, see /etc/sudoers.d/container-init):
 #   SKIP_FIREWALL=1          skip the firewall
@@ -72,6 +72,13 @@ ssh_dir_mount() {
         END { if (mode) print mode }' /proc/self/mountinfo
 }
 
+# True if root in this container can change kernel settings of the host. Docker mounts
+# /proc/sys read-only, unless started with systempaths=unconfined or --privileged.
+host_sysctls_writable() {
+    # Fields: 5 = mount point, 6 = mount options
+    ! awk '$5 == "/proc/sys" && $6 ~ /(^|,)ro(,|$)/ { ro = 1 } END { exit !ro }' /proc/self/mountinfo
+}
+
 # Report what is actually in effect, which can differ from what was configured.
 # Read-only, and also run on later calls, so the state can be checked at any time.
 security_check() {
@@ -111,17 +118,26 @@ security_check() {
         ssh_note=("SSH is enabled: the agent can also authorize its own SSH keys.")
     fi
 
+    # Needed by Podman, and harmless as long as node can't become root
+    local -a host_note=()
+    if host_sysctls_writable; then
+        host_note=("Root can also change the host's kernel settings here (systempaths=unconfined or" \
+            "--privileged), which is enough to take over the Docker host.")
+    fi
+
     # Being able to run a shell as root without a password is full access
     if runuser -u node -- sudo -n /bin/sh -c 'exit 0' &>/dev/null; then
         if [[ "$sudo_mode" == "restricted" ]]; then
             print_banner "WARNING: SUDO IS UNRESTRICTED DESPITE THE SUDO SETTINGS" \
                 "node can still run anything as root without a password, including turning" \
                 "the firewall off. Check SUDO_ALLOWED_COMMANDS for shells." \
+                "${host_note[@]}" \
                 "${ssh_note[@]}"
         else
             print_banner "WARNING: SUDO IS UNRESTRICTED" \
                 "The agent can run anything as root without a password, including turning" \
                 "the firewall off. Set SUDO_ALLOWED_COMMANDS and/or SUDO_PASSWORD_HASH to restrict it." \
+                "${host_note[@]}" \
                 "${ssh_note[@]}"
         fi
     # Docker access is root access: the policy can't contain an agent that can run containers
@@ -212,6 +228,48 @@ if command -v dockerd &>/dev/null && [[ "${DIND_ENABLED:-1}" != "0" ]]; then
     fi
 elif command -v dockerd &>/dev/null; then
     echo "DIND_ENABLED=0, not starting the Docker daemon."
+    echo ""
+fi
+
+# ========================================
+# Rootless Podman (Podman variants)
+# ========================================
+# Everything here runs as node: Podman gets no privileges that node doesn't have
+PODMAN_RUNTIME_DIR=/run/user/1000
+
+as_node() {
+    (cd / && exec runuser -u node -- env HOME=/home/node XDG_RUNTIME_DIR="$PODMAN_RUNTIME_DIR" "$@")
+}
+
+setup_podman() {
+    # State from before a restart makes Podman believe its containers still run
+    rm -rf --one-file-system "$PODMAN_RUNTIME_DIR"
+    install -d -m 0755 /run/user
+    install -d -o node -g node -m 0700 "$PODMAN_RUNTIME_DIR"
+
+    # Run a container to find missing flags. Its root filesystem is only a mount of /usr,
+    # so this needs no image.
+    local probe="$PODMAN_RUNTIME_DIR/probe" err
+    as_node mkdir "$probe"
+    as_node ln -s usr/bin usr/lib "$probe/"
+    [[ -d /usr/lib64 ]] && as_node ln -s usr/lib64 "$probe/"
+    if ! err=$(as_node timeout 30 podman run --rm -v /usr:/usr:ro --rootfs "$probe" /usr/bin/true 2>&1); then
+        echo "Warning: Podman can't run containers: $(tail -n 1 <<< "$err")"
+        echo "  Required flags: --security-opt seccomp=unconfined --security-opt apparmor=unconfined"
+        echo "                  --security-opt systempaths=unconfined --device /dev/net/tun"
+        return
+    fi
+    rm -rf --one-file-system "$probe"
+
+    # Docker-compatible API for Testcontainers and other tools that use DOCKER_HOST
+    as_node mkdir -p "$PODMAN_RUNTIME_DIR/podman"
+    as_node setsid podman system service --time=0 "unix://$PODMAN_RUNTIME_DIR/podman/podman.sock" \
+        < /dev/null &> /dev/null &
+    echo "Podman ready (rootless)."
+}
+
+if [[ -x /usr/bin/podman ]]; then
+    setup_podman
     echo ""
 fi
 

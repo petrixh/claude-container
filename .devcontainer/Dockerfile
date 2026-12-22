@@ -1,7 +1,8 @@
 # Coding Agent Development Container
 # Based on the official reference implementation with Java 25 support
 # Multi-stage build supporting base (Claude Code), opencode, and their
-# Docker-in-Docker variants (dind, opencode-dind)
+# Docker-in-Docker (dind, opencode-dind) and rootless Podman (podman,
+# opencode-podman) variants
 
 ARG NODE_VERSION=22
 ARG VARIANT=base
@@ -398,3 +399,52 @@ USER node
 
 ENTRYPOINT ["/usr/local/sbin/entrypoint-dind.sh"]
 CMD ["/bin/zsh"]
+
+# ========================================
+# PODMAN STAGE (Claude Code + rootless Podman)
+# ========================================
+# Containers without a root daemon or --privileged. The entrypoint is the one of the
+# base stage; container-init prepares Podman when it is installed.
+FROM base AS podman
+
+USER root
+
+COPY install-podman.sh /usr/local/sbin/install-podman.sh
+RUN bash /usr/local/sbin/install-podman.sh
+
+# container-init creates the runtime directory and starts the API socket in it, as node.
+# Published ports are on localhost, not on the bridge gateway Testcontainers would use.
+ENV XDG_RUNTIME_DIR=/run/user/1000 \
+    DOCKER_HOST=unix:///run/user/1000/podman/podman.sock \
+    TESTCONTAINERS_HOST_OVERRIDE=localhost
+
+# Podman's overlay storage can't sit on the container's own overlay filesystem, so
+# this gives it an anonymous volume if none is mounted
+VOLUME /home/node/.local/share/containers
+
+WORKDIR /workspace
+USER node
+
+# ========================================
+# OPENCODE-PODMAN STAGE (OpenCode + rootless Podman)
+# ========================================
+# Same Podman setup as the `podman` stage, on top of the OpenCode agent.
+FROM opencode AS opencode-podman
+
+USER root
+
+COPY install-podman.sh /usr/local/sbin/install-podman.sh
+RUN bash /usr/local/sbin/install-podman.sh
+
+# container-init creates the runtime directory and starts the API socket in it, as node.
+# Published ports are on localhost, not on the bridge gateway Testcontainers would use.
+ENV XDG_RUNTIME_DIR=/run/user/1000 \
+    DOCKER_HOST=unix:///run/user/1000/podman/podman.sock \
+    TESTCONTAINERS_HOST_OVERRIDE=localhost
+
+# Podman's overlay storage can't sit on the container's own overlay filesystem, so
+# this gives it an anonymous volume if none is mounted
+VOLUME /home/node/.local/share/containers
+
+WORKDIR /workspace
+USER node
