@@ -1059,7 +1059,8 @@ Not allowed, but often needed. Most are in the file already, commented out:
 | For | Add |
 |-----|-----|
 | Vaadin commercial components | `maven.vaadin.com`, `tools.vaadin.com`, `vaadin.com`, `cdn.vaadin.com` |
-| Remote MCP servers | Their host, e.g. `mcp.vaadin.com` |
+| Vaadin docs MCP server | `mcp.vaadin.com` |
+| Other remote MCP servers | Their host, e.g. `mcp.example.com` |
 | OpenCode model catalog | `models.opencode.ai` |
 | Other LLM providers | Their API host, e.g. `api.openai.com` |
 | Gradle, Python | `plugins.gradle.org`, `services.gradle.org`; `pypi.org`, `files.pythonhosted.org` |
