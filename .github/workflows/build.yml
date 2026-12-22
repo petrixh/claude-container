@@ -75,7 +75,7 @@ jobs:
       # shouldn't take down the otherwise-healthy base and dind builds.
       fail-fast: false
       matrix:
-        variant: [base, dind, opencode, opencode-dind]
+        variant: [base, dind, podman, opencode, opencode-dind, opencode-podman]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -86,10 +86,14 @@ jobs:
             image_suffix: ""
           - variant: dind
             image_suffix: "-dind"
+          - variant: podman
+            image_suffix: "-podman"
           - variant: opencode
             image_suffix: "-opencode"
           - variant: opencode-dind
             image_suffix: "-opencode-dind"
+          - variant: opencode-podman
+            image_suffix: "-opencode-podman"
 
     steps:
       - name: Checkout repository
@@ -125,7 +129,7 @@ jobs:
           cache-from: type=gha,scope=base-common-${{ matrix.arch }}
 
       # Test the JDK: every variant inherits Java from the base-common stage,
-      # so this runs for all four and catches a broken JAVA_HOME symlink too.
+      # so this runs for all of them and catches a broken JAVA_HOME symlink too.
       - name: Test Java installation
         run: |
           echo "=== Testing Java (${{ matrix.variant }}) ==="
@@ -294,6 +298,39 @@ jobs:
             $NET -e SUDO_ALLOWED_COMMANDS=/bin/sh
           echo "PASS: security check reports the actual firewall and sudo state"
 
+          # Same, but with a string that must not appear in the output
+          check_not() {
+            local name="$1" unwanted="$2" out; shift 2
+            echo "--- $name"
+            out=$(docker run --rm -e DIND_ENABLED=0 -e SKIP_FIREWALL=1 "$@" claude-container:${{ matrix.variant }}-test true 2>&1)
+            sed -n '/^Security check:/,$p' <<< "$out"
+            grep -q '^Security check:' <<< "$out" || { echo "$out"; echo "FAIL: no security check"; exit 1; }
+            ! grep -qF "$unwanted" <<< "$out" || { echo "$out"; echo "FAIL: unexpected '$unwanted'"; exit 1; }
+          }
+          TMP=$(mktemp -d)
+          ssh-keygen -t ed25519 -f "$TMP/key" -N "" -q
+          mkdir "$TMP/dot-ssh"
+          KEY="SSH_PUBLIC_KEY=$(cat "$TMP/key.pub")"
+          SSH_NOTE="can also authorize its own SSH keys"
+          check "SSH on, default sudo" "SUDO IS UNRESTRICTED" "$SSH_NOTE" -e SKIP_FIREWALL=1 -e "$KEY"
+          check "SSH on, allowlisted shell" "UNRESTRICTED DESPITE THE SUDO SETTINGS" "$SSH_NOTE" \
+            -e SKIP_FIREWALL=1 -e "$KEY" -e SUDO_ALLOWED_COMMANDS=/bin/sh
+          case "${{ matrix.variant }}" in *dind)
+            # A dummy socket is enough: the check only looks for its presence
+            python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$TMP/docker.sock"
+            check "SSH on, restricted sudo, Docker" "DOCKER GIVES ROOT ACCESS" "$SSH_NOTE" \
+              -e SKIP_FIREWALL=1 -e "$KEY" -e SUDO_ALLOWED_COMMANDS=none -v "$TMP/docker.sock:/var/run/docker.sock"
+          esac
+          check_not "SSH on, restricted sudo" "$SSH_NOTE" -e "$KEY" -e SUDO_ALLOWED_COMMANDS=none
+          check_not "SSH off, default sudo" "$SSH_NOTE"
+          check_not "No ~/.ssh mount" "~/.ssh IS A"
+          check "Writable ~/.ssh mount" "~/.ssh IS A WRITABLE MOUNT" "OK: sudo is restricted" \
+            -e SKIP_FIREWALL=1 -e SUDO_ALLOWED_COMMANDS=none -v "$TMP/dot-ssh:/home/node/.ssh"
+          check "Read-only ~/.ssh mount" "~/.ssh IS A MOUNT (READ-ONLY)" "OK: sudo is restricted" \
+            -e SKIP_FIREWALL=1 -e SUDO_ALLOWED_COMMANDS=none -v "$TMP/dot-ssh:/home/node/.ssh:ro"
+          rm -rf "$TMP"
+          echo "PASS: security check reports the SSH risks"
+
       # Test Playwright (base + opencode share the playwright layer)
       - name: Test Playwright installation
         if: matrix.variant == 'base' || matrix.variant == 'opencode'
@@ -357,7 +394,7 @@ jobs:
       # in both variants. DIND_ENABLED=0 because its container-init would otherwise
       # start dockerd in opencode-dind, which needs --privileged.
       - name: Test OpenCode installation
-        if: matrix.variant == 'opencode' || matrix.variant == 'opencode-dind'
+        if: startsWith(matrix.variant, 'opencode')
         run: |
           echo "=== Testing OpenCode CLI (${{ matrix.variant }}) ==="
           docker run --rm --entrypoint /usr/local/bin/entrypoint.sh \
@@ -410,7 +447,7 @@ jobs:
       # `opencode debug paths` touches the state directories on startup, so it
       # fails if they are unusable.
       - name: Test OpenCode launches without the entrypoint
-        if: matrix.variant == 'opencode' || matrix.variant == 'opencode-dind'
+        if: startsWith(matrix.variant, 'opencode')
         run: |
           echo "=== Testing opencode launch, entrypoint bypassed (${{ matrix.variant }}) ==="
           check='
@@ -463,6 +500,89 @@ jobs:
               docker version
             '
           echo "PASS: dockerd starts and responds"
+
+      # Test rootless Podman with the firewall on and sudo restricted: containers, builds,
+      # compose and the Docker API work, their traffic is filtered too, and they give the
+      # agent no way to become root in the outer container. Docker Hub pulls are blocked by
+      # the firewall, so the image comes from the runner.
+      - name: Test rootless Podman
+        if: endsWith(matrix.variant, 'podman')
+        run: |
+          echo "=== Testing rootless Podman (${{ matrix.variant }}) ==="
+          DIR="${RUNNER_TEMP}/podman-test"
+          mkdir -p "${DIR}/conf"
+          docker pull -q alpine:latest
+          docker save alpine:latest -o "${DIR}/alpine.tar"
+          echo "dns.google" > "${DIR}/conf/allowed-domains.conf"
+          cat > "${DIR}/Dockerfile" <<'EOF'
+          FROM alpine
+          RUN echo built > /result
+          CMD ["cat", "/result"]
+          EOF
+          cat > "${DIR}/compose.yml" <<'EOF'
+          services:
+            web:
+              image: docker.io/library/alpine:latest
+              command: sh -c 'echo compose-ok > /tmp/index.html && nc -lk -p 80 -e cat /tmp/index.html'
+            client:
+              image: docker.io/library/alpine:latest
+              command: sh -c 'sleep 3; nc -w 3 web 80 < /dev/null'
+              depends_on: [web]
+          EOF
+          cat > "${DIR}/test.sh" <<'EOF'
+          fail() { echo "FAIL: $*"; exit 1; }
+          podman load -qi /test/alpine.tar || fail "podman load"
+
+          echo "--- Containers, builds, compose and the Docker API"
+          [ "$(podman info --format '{{.Store.GraphDriverName}}')" = overlay ] || fail "not using overlay storage"
+          [ "$(docker run --rm alpine id -u)" = 0 ] || fail "docker run"
+          docker build -q -t built -f /test/Dockerfile /test || fail "docker build"
+          [ "$(docker run --rm built)" = built ] || fail "running the built image"
+          mkdir -p ~/compose-test && cd ~/compose-test && cp /test/compose.yml .
+          timeout 60 docker compose up -d || fail "docker compose up"
+          for i in $(seq 1 15); do docker compose logs client 2>&1 | grep -q compose-ok && break; sleep 1; done
+          docker compose logs client 2>&1 | grep -q compose-ok || fail "compose services can't reach each other"
+          [ "$(curl -sS --unix-socket "${DOCKER_HOST#unix://}" http://d/_ping)" = OK ] || fail "Docker API"
+
+          echo "--- The firewall applies to containers"
+          podman network create test-net > /dev/null || fail "network create"
+          for net in pasta test-net host; do
+            podman run --rm --network "$net" alpine wget -q -T 10 -O /dev/null https://dns.google || fail "whitelisted host blocked ($net)"
+            out=$(podman run --rm --network "$net" alpine wget -q -T 10 -O /dev/null http://9.9.9.9 2>&1) && fail "firewall bypassed ($net)"
+            grep -q "Connection refused" <<< "$out" || fail "expected a refused connection ($net), got: $out"
+          done
+
+          echo "--- Containers don't give root access"
+          sudo -n true 2>/dev/null && fail "sudo is not restricted"
+          root_in_container() { podman run --rm --privileged --network host --pid host -v /:/host alpine chroot /host "$@"; }
+          root_in_container /usr/bin/id || fail "privileged container did not run, so the checks below prove nothing"
+          root_in_container /usr/sbin/iptables -F OUTPUT && fail "container can change the firewall"
+          root_in_container /bin/cat /etc/shadow && fail "container can read root's files"
+          root_in_container /bin/sh -c 'echo "node ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/test' && fail "container can change the sudo policy"
+          root_in_container /bin/sh -c 'cat /proc/sys/kernel/core_pattern > /proc/sys/kernel/core_pattern' && fail "container can change host kernel settings"
+
+          sudo -n /usr/local/sbin/container-init | tee /tmp/check
+          grep -q "OK: firewall is active" /tmp/check && grep -q "OK: sudo is restricted" /tmp/check || fail "security check"
+          echo "ALL CHECKS PASSED"
+          EOF
+          chmod -R a+rX "${DIR}"
+          out=$(docker run --rm \
+            --cap-add=NET_ADMIN --cap-add=NET_RAW \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            --security-opt systempaths=unconfined \
+            --device /dev/net/tun \
+            -e SUDO_ALLOWED_COMMANDS=none \
+            -v "${DIR}:/test:ro" \
+            -v "${DIR}/conf:/etc/claude-container:ro" \
+            claude-container:${{ matrix.variant }}-test bash /test/test.sh 2>&1) || true
+          echo "$out"
+          grep -q "ALL CHECKS PASSED" <<< "$out" || { echo "FAIL: rootless Podman checks"; exit 1; }
+
+          echo "--- Missing flags are reported"
+          out=$(docker run --rm -e SKIP_FIREWALL=1 claude-container:${{ matrix.variant }}-test true 2>&1)
+          grep -q "Podman can't run containers" <<< "$out" || { echo "$out"; echo "FAIL: no warning"; exit 1; }
+          echo "PASS: Podman works, is covered by the firewall and gives no root access"
 
       # Test that Playwright and the Agent CLI use the browsers baked into the image.
       # They fail in two ways: not finding the browsers (and downloading them again), or
@@ -535,6 +655,94 @@ jobs:
             '
           echo "PASS: playwright-cli is installed, skill present, browser launches"
 
+      # Test the optional SSH server: off without SSH_PUBLIC_KEY; with it, sshd is
+      # started by container-init (also with the firewall on and sudo restricted),
+      # key login as node works on port 2222, the session sees the container env,
+      # and password login is refused even though SUDO_PASSWORD_HASH gives node a
+      # real password. The agent can't add keys, and sshd is not started at all if
+      # its configuration would allow anything but public key login.
+      - name: Test optional SSH server
+        if: matrix.variant == 'base' || matrix.variant == 'opencode'
+        run: |
+          echo "=== Testing optional SSH server (${{ matrix.variant }}) ==="
+          IMAGE=claude-container:${{ matrix.variant }}-test
+
+          echo "Test: sshd is not started without SSH_PUBLIC_KEY..."
+          docker run --rm -e SKIP_FIREWALL=1 "${IMAGE}" bash -c '! pgrep -x sshd'
+          echo "PASS: sshd not running by default"
+
+          ssh-keygen -t ed25519 -f /tmp/ci-ssh-key -N "" -q
+          ssh-keygen -t ed25519 -f /tmp/ci-ssh-key2 -N "" -q
+          ssh-keygen -t ed25519 -f /tmp/ci-ssh-agent-key -N "" -q
+          HASH=$(openssl passwd -6 -salt citest testpass)
+          # Two keys plus an invalid line; quoted as in an env file
+          KEYS="'$(cat /tmp/ci-ssh-key.pub)
+          not-a-key
+          $(cat /tmp/ci-ssh-key2.pub)'"
+          docker run -d --name ssh-test \
+            --cap-add=NET_ADMIN --cap-add=NET_RAW \
+            -e SUDO_ALLOWED_COMMANDS=none \
+            -e SUDO_PASSWORD_HASH="${HASH}" \
+            -e SSH_PUBLIC_KEY="${KEYS}" \
+            -e CI_MARKER=from-docker-run \
+            -p 2222:2222 \
+            "${IMAGE}" sleep infinity
+          trap 'docker rm -f ssh-test >/dev/null' EXIT
+
+          SSH_OPTS="-p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5"
+          for i in $(seq 1 60); do
+            ssh ${SSH_OPTS} -i /tmp/ci-ssh-key node@localhost true 2>/dev/null && break
+            sleep 1
+          done
+          docker logs ssh-test 2>&1 | sed -n '/Setting up SSH server/,/^$/p'
+          docker logs ssh-test 2>&1 | grep -q "not a valid public key" \
+            || { docker logs ssh-test; echo "FAIL: invalid key line not reported"; exit 1; }
+
+          echo "Test: both keys log in, session has the container env..."
+          for key in /tmp/ci-ssh-key /tmp/ci-ssh-key2; do
+            ssh ${SSH_OPTS} -i "${key}" node@localhost '
+              set -e
+              [ "$(whoami)" = node ]
+              [ -n "${JAVA_HOME}" ] && java -version
+              [ "${CI_MARKER}" = from-docker-run ]
+              [ -z "${SUDO_PASSWORD_HASH:-}" ] && [ -z "${SSH_PUBLIC_KEY:-}" ]
+            ' || { docker logs ssh-test; echo "FAIL: key login with ${key}"; exit 1; }
+          done
+          echo "PASS: key login as node works, container env is loaded"
+
+          echo "Test: the server offers public key login only..."
+          # Ask with no credentials: sshd answers with every method it would accept
+          methods=$(ssh ${SSH_OPTS} -v -o PreferredAuthentications=none node@localhost true 2>&1 \
+            | sed -n 's/.*Authentications that can continue: //p' | head -1 | tr -d '\r')
+          echo "Offered: ${methods}"
+          [ "${methods}" = publickey ] || { echo "FAIL: expected only publickey, got '${methods}'"; exit 1; }
+          if ssh ${SSH_OPTS} -o PubkeyAuthentication=no node@localhost true 2>/dev/null; then
+            echo "FAIL: login without a key succeeded"; exit 1
+          fi
+          echo "PASS: password and keyboard-interactive login are not offered"
+
+          echo "Test: the agent can't authorize its own keys..."
+          docker exec ssh-test bash -c '
+            set -e
+            [ "$(stat -c %U:%a /etc/ssh/authorized_keys/node)" = root:644 ]
+            ! [ -w /etc/ssh/authorized_keys/node ] && ! [ -w /etc/ssh/authorized_keys ]
+          ' || { echo "FAIL: authorized keys file is writable by node"; exit 1; }
+          docker exec ssh-test bash -c 'mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys' < /tmp/ci-ssh-agent-key.pub
+          if ssh ${SSH_OPTS} -i /tmp/ci-ssh-agent-key node@localhost true 2>/dev/null; then
+            echo "FAIL: key added to ~/.ssh/authorized_keys was accepted"; exit 1
+          fi
+          echo "PASS: only keys from SSH_PUBLIC_KEY are accepted"
+
+          echo "Test: sshd is not started if a drop-in re-enables passwords..."
+          out=$(docker run --rm -e SKIP_FIREWALL=1 -e SSH_PUBLIC_KEY="$(cat /tmp/ci-ssh-key.pub)" \
+            --entrypoint bash "${IMAGE}" -c '
+              printf "PasswordAuthentication yes\nAuthenticationMethods any\n" | sudo tee /etc/ssh/sshd_config.d/00-aaa.conf >/dev/null
+              /usr/local/sbin/entrypoint.sh bash -c "pgrep -x sshd && echo SSHD_RUNNING || echo SSHD_NOT_RUNNING"
+            ' 2>&1)
+          echo "$out" | sed -n '/Setting up SSH server/,/^$/p'
+          grep -q "^SSHD_NOT_RUNNING" <<< "$out" || { echo "$out"; echo "FAIL: sshd started with password login enabled"; exit 1; }
+          echo "PASS: sshd refuses to start unless public key is the only login method"
+
       # Build and push multi-platform images
       - name: Build and push
         id: push
@@ -586,10 +794,14 @@ jobs:
             image_suffix: ""
           - variant: dind
             image_suffix: "-dind"
+          - variant: podman
+            image_suffix: "-podman"
           - variant: opencode
             image_suffix: "-opencode"
           - variant: opencode-dind
             image_suffix: "-opencode-dind"
+          - variant: opencode-podman
+            image_suffix: "-opencode-podman"
     steps:
       # The result only exists if the test job passed, so these fail if it didn't.
       - name: Check that amd64 passed
