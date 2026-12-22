@@ -19,6 +19,8 @@ SSH_PORT=2222
 KEYS_DIR=/etc/ssh/authorized_keys
 KEYS_FILE="$KEYS_DIR/node"
 ENV_SNAPSHOT=/var/lib/claude-container/ssh-env
+HOST_KEYS_DIR=/etc/ssh/host_keys
+HOST_KEY="$HOST_KEYS_DIR/ssh_host_ed25519_key"
 
 if [[ $EUID -ne 0 ]]; then
     echo "setup-ssh must run as root (it is run by container-init)" >&2
@@ -96,8 +98,27 @@ if [[ "$(getent passwd node | cut -d: -f7)" != "/bin/zsh" ]]; then
     usermod -s /bin/zsh node
 fi
 
-# Host keys are removed at build time so every container gets its own
-ssh-keygen -A > /dev/null
+# The host key is the container's identity to SSH clients. The image has none, so each
+# container generates its own, unless a volume mounted here has one from an earlier
+# container. Only root may enter the directory, whatever the volume's permissions were.
+mkdir -p "$HOST_KEYS_DIR"
+chown root:root "$HOST_KEYS_DIR"
+chmod 0700 "$HOST_KEYS_DIR"
+if [[ -f "$HOST_KEY" ]]; then
+    # ssh-keygen and sshd refuse a key that others can read
+    chown root:root "$HOST_KEY"
+    chmod 0600 "$HOST_KEY"
+fi
+if [[ -e "$HOST_KEY" ]] && ! ssh-keygen -y -P "" -f "$HOST_KEY" > /dev/null 2>&1; then
+    echo "  Warning: the stored SSH host key is not usable, generating a new one."
+    rm -f "$HOST_KEY"
+fi
+if [[ ! -e "$HOST_KEY" ]]; then
+    # Generated aside and moved, so an interrupted start can't leave half a key
+    tmp=$(mktemp -d "$HOST_KEYS_DIR/.new.XXXXXX")
+    ssh-keygen -q -t ed25519 -N "" -C "" -f "$tmp/key" && mv "$tmp/key" "$HOST_KEY"
+    rm -rf "$tmp"
+fi
 mkdir -p /run/sshd
 
 # Fail closed: only start sshd if public key is the only way to log in. This
@@ -132,6 +153,7 @@ elif ! /usr/sbin/sshd; then
     exit 1
 else
     echo "  SSH server started on port $SSH_PORT, public key login only (${#valid_keys[@]} key(s) authorized)."
+    echo "  Host key: $(ssh-keygen -l -f "$HOST_KEY" | cut -d' ' -f2) (ED25519)"
 fi
 echo "  Publish the port (e.g. -p 2222:2222), then: ssh -p 2222 node@localhost"
 echo ""

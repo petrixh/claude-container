@@ -18,6 +18,8 @@ services:
       - ${HOME}/.claude:/home/node/.claude:cached
       - ./:/workspace:delegated
       - claude-bashhistory:/commandhistory
+      # SSH host key, so the container keeps its identity when recreated
+      - ssh-host-keys:/etc/ssh/host_keys
     environment:
       - TZ=${TZ:-Europe/Helsinki}
       - GH_TOKEN=${GH_TOKEN}
@@ -63,6 +65,8 @@ services:
       - ${HOME}/.claude:/home/node/.claude:cached
       - ./:/workspace:delegated
       - claude-bashhistory:/commandhistory
+      # SSH host key, so the container keeps its identity when recreated
+      - ssh-host-keys:/etc/ssh/host_keys
       - claude-docker-data:/var/lib/docker
     environment:
       - TZ=${TZ:-Europe/Helsinki}
@@ -107,6 +111,8 @@ services:
       - ${HOME}/.claude:/home/node/.claude:cached
       - ./:/workspace:delegated
       - claude-bashhistory:/commandhistory
+      # SSH host key, so the container keeps its identity when recreated
+      - ssh-host-keys:/etc/ssh/host_keys
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - TZ=${TZ:-Europe/Helsinki}
@@ -151,6 +157,8 @@ services:
       # workspace mount below - no separate mount needed. See OPENCODE_V2_UPGRADE.md.
       - ./:/workspace:delegated
       - opencode-bashhistory:/commandhistory
+      # SSH host key, so the container keeps its identity when recreated
+      - ssh-host-keys:/etc/ssh/host_keys
     environment:
       - TZ=${TZ:-Europe/Helsinki}
       - GH_TOKEN=${GH_TOKEN}
@@ -195,6 +203,8 @@ services:
       # workspace mount below - no separate mount needed. See OPENCODE_V2_UPGRADE.md.
       - ./:/workspace:delegated
       - opencode-bashhistory:/commandhistory
+      # SSH host key, so the container keeps its identity when recreated
+      - ssh-host-keys:/etc/ssh/host_keys
       - opencode-docker-data:/var/lib/docker
     environment:
       - TZ=${TZ:-Europe/Helsinki}
@@ -223,3 +233,4 @@ volumes:
   claude-docker-data:
   opencode-bashhistory:
   opencode-docker-data:
+  ssh-host-keys:

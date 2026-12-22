@@ -37,6 +37,7 @@
   "remoteUser": "node",
   "mounts": [
     "source=opencode-bashhistory-${devcontainerId},target=/commandhistory,type=volume",
+    "source=ssh-host-keys-${devcontainerId},target=/etc/ssh/host_keys,type=volume",
     "source=opencode-docker-data-${devcontainerId},target=/var/lib/docker,type=volume"
   ],
   // Optional SSH access (set SSH_PUBLIC_KEY on the host): publish container port 2222.

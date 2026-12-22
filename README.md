@@ -70,6 +70,8 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 # container on port 2222 for user "node". Public key login only: password login
 # is always disabled, also when SUDO_PASSWORD_HASH sets a password. Publish the
 # port with e.g. -p 2222:2222 and connect with: ssh -p 2222 node@localhost
+# To keep the same SSH host key when the container is recreated (no "host
+# identification has changed" warning), add: -v claude-ssh-host-keys:/etc/ssh/host_keys
 # Generate a key pair on Linux/macOS with:
 #   ssh-keygen -t ed25519 -f ~/.ssh/claude-container -N "" && cat ~/.ssh/claude-container.pub
 # SSH_PUBLIC_KEY=ssh-ed25519 AAAA... you@example.com
@@ -107,7 +109,7 @@ docker run -it --rm \
 #  -v "$HOME/.config/claude-container:/etc/claude-container:ro" \
 ```
 
-(Optional) If you set `SSH_PUBLIC_KEY`, also publish the SSH port by adding `-p 2222:2222 \` to the command above (change the first number to use a different host port, e.g. when running several containers), then connect from the host with:
+(Optional) If you set `SSH_PUBLIC_KEY`, also publish the SSH port by adding `-p 2222:2222 \` to the command above (change the first number to use a different host port, e.g. when running several containers), and `-v claude-ssh-host-keys:/etc/ssh/host_keys \` to keep the same host key when the container is recreated. Then connect from the host with:
 
 ```
 ssh -i ~/.ssh/claude-container -p 2222 node@localhost
@@ -139,6 +141,7 @@ then create a devcontainer file under `.devcontainer/devcontainer.json` with the
     "--cap-add=NET_RAW",
     "--env-file=.devcontainer/.env", //if desired to setup vars in a file instead, comment out containerEnv-entries if used
     // "--publish=2222:2222", // optional SSH access when SSH_PUBLIC_KEY is set, change the first number for a different host port
+    // "--volume=claude-ssh-host-keys:/etc/ssh/host_keys", // with SSH: keep the same host key when the container is rebuilt
   ],
 // If you want to bring env variables from your current environment to the devcontainer
   // "containerEnv": {
@@ -259,6 +262,8 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 # container on port 2222 for user "node". Public key login only: password login
 # is always disabled, also when SUDO_PASSWORD_HASH sets a password. Publish the
 # port with e.g. -p 2222:2222 and connect with: ssh -p 2222 node@localhost
+# To keep the same SSH host key when the container is recreated (no "host
+# identification has changed" warning), add: -v claude-ssh-host-keys:/etc/ssh/host_keys
 # Generate a key pair on Linux/macOS with:
 #   ssh-keygen -t ed25519 -f ~/.ssh/claude-container -N "" && cat ~/.ssh/claude-container.pub
 # SSH_PUBLIC_KEY=ssh-ed25519 AAAA... you@example.com
@@ -1269,6 +1274,7 @@ All variants can optionally run an SSH server, so you can connect from another t
      --env-file .env \
      -v "$(pwd):/workspace" \
      -p 2222:2222 \
+     -v claude-ssh-host-keys:/etc/ssh/host_keys \
      claude-container:base
    ```
    With Docker Compose, uncomment the `# - "2222:2222"` line under the service's `ports:`. With the dev container configs, uncomment `"appPort"`.
@@ -1287,15 +1293,20 @@ All variants can optionally run an SSH server, so you can connect from another t
 - sshd is started by `container-init` before the [sudo policy](#sudo-policy) is applied, so it works with restricted sudo too.
 - SSH sessions get the same environment as the container (`GH_TOKEN`, `CLAUDE_CONFIG_DIR`, `JAVA_HOME`, `PATH`, ...) and use zsh, so `claude`/`opencode`, `java`, `gh` etc. work as in `docker exec`.
 - **Running several containers:** give each one a different host port, e.g. `-p 2223:2222`, and connect with `ssh -p 2223 ...`.
-- **Host keys** are generated when the container starts, so a new container (e.g. after `--rm`) has new host keys and `ssh` warns about a changed host key. For local throwaway containers you can skip host key checks with an entry in `~/.ssh/config`:
+- **Keep the host key when the container is recreated.** The container's identity is the key in `/etc/ssh/host_keys`, generated at the first start with SSH enabled. Without a volume there, every new container has a new key and `ssh` refuses to connect until you run `ssh-keygen -R "[localhost]:2222"`. The Docker Compose and dev container configs already mount a volume. With `docker run`, add:
+  ```bash
+  -v claude-ssh-host-keys:/etc/ssh/host_keys
+  ```
+  - Containers sharing the volume share the identity. Use a different volume name for each container if you want to tell them apart.
+  - Use a named volume, not a host folder: the directory is made root-only at startup.
+  - An agent with root (the default sudo) can read the key and could impersonate the container. To replace it, remove the container and run `docker volume rm claude-ssh-host-keys`.
+- A `~/.ssh/config` entry saves typing the options:
   ```
   Host claude-container
     HostName localhost
     Port 2222
     User node
     IdentityFile ~/.ssh/claude-container
-    StrictHostKeyChecking no
-    UserKnownHostsFile /dev/null
   ```
   Then just `ssh claude-container`.
 - The firewall only restricts **outbound** traffic, so it doesn't block incoming SSH. To accept connections from your own machine only, publish the port on loopback: `-p 127.0.0.1:2222:2222`.

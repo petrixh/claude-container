@@ -32,6 +32,7 @@
   "remoteUser": "node",
   "mounts": [
     "source=claude-code-bashhistory-${devcontainerId},target=/commandhistory,type=volume",
+    "source=ssh-host-keys-${devcontainerId},target=/etc/ssh/host_keys,type=volume",
     "source=${localEnv:HOME}/.claude,target=/home/node/.claude,type=bind,consistency=cached"
   ],
   // Optional SSH access (set SSH_PUBLIC_KEY on the host): publish container port 2222.

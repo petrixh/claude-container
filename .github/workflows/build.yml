@@ -646,6 +646,26 @@ jobs:
           fi
           echo "PASS: only keys from SSH_PUBLIC_KEY are accepted"
 
+          echo "Test: the host key is kept in a volume, and new without one..."
+          # Prints the host key fingerprint a new container ends up with
+          host_key() {
+            docker run --rm -e SKIP_FIREWALL=1 -e SUDO_ALLOWED_COMMANDS=none \
+              -e SSH_PUBLIC_KEY="$(cat /tmp/ci-ssh-key.pub)" "$@" "${IMAGE}" bash -c '
+                ls /etc/ssh/host_keys 2>/dev/null && echo "HOST KEYS READABLE BY NODE"
+                ssh-keyscan -p 2222 localhost 2>/dev/null | ssh-keygen -l -f - | sed "s/^/SCANNED /"
+              ' > /tmp/ci-host-key.log 2>&1 || true
+            ! grep -q "READABLE BY NODE" /tmp/ci-host-key.log || { cat /tmp/ci-host-key.log >&2; return 1; }
+            grep -o "^SCANNED.*SHA256:[^ ]*" /tmp/ci-host-key.log || { cat /tmp/ci-host-key.log >&2; return 1; }
+          }
+          first=$(host_key -v ci-ssh-host-keys:/etc/ssh/host_keys)
+          second=$(host_key -v ci-ssh-host-keys:/etc/ssh/host_keys)
+          other=$(host_key)
+          docker volume rm ci-ssh-host-keys > /dev/null
+          echo "With volume: ${first} / ${second}; without: ${other}"
+          [ "${first}" = "${second}" ] || { echo "FAIL: host key changed despite the volume"; exit 1; }
+          [ "${first}" != "${other}" ] || { echo "FAIL: containers without a volume share a host key"; exit 1; }
+          echo "PASS: host key persists in the volume and is not readable by node"
+
           echo "Test: sshd is not started if a drop-in re-enables passwords..."
           out=$(docker run --rm -e SKIP_FIREWALL=1 -e SSH_PUBLIC_KEY="$(cat /tmp/ci-ssh-key.pub)" \
             --entrypoint bash "${IMAGE}" -c '
