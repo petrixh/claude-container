@@ -15,9 +15,56 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
+# How the jobs fit together:
+#   base-layers     builds the layers all variants share, once per architecture, and
+#                   caches them
+#   test            builds each variant for each architecture on a native runner (no
+#                   emulation), tests it, and pushes it by digest without a tag
+#   build-and-test  per variant: passes only if both architectures passed, then tags
+#                   the two as one multi-platform image
 jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
+  base-layers:
+    name: base layers (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # The only job that writes the cache, with one scope per architecture: builds that
+      # share a scope overwrite each other's cache. Only the shared layers are cached, to
+      # stay well below GitHub's 10 GB limit. The agent CLIs are installed in the variant
+      # stages, so every build gets their current version.
+      - name: Build shared layers
+        uses: docker/build-push-action@v7
+        with:
+          context: .devcontainer
+          file: .devcontainer/Dockerfile
+          target: base-common
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=cacheonly
+          # The weekly build picks up new versions of everything (apt packages, Java,
+          # Playwright and its browsers), which cached layers would hide.
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: type=gha,scope=base-common-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=base-common-${{ matrix.arch }}
+
+  test:
+    name: test (${{ matrix.variant }}, ${{ matrix.arch }})
+    needs: base-layers
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -28,7 +75,13 @@ jobs:
       # shouldn't take down the otherwise-healthy base and dind builds.
       fail-fast: false
       matrix:
+        variant: [base, dind, opencode, opencode-dind]
+        arch: [amd64, arm64]
         include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-26.04-arm
           - variant: base
             image_suffix: ""
           - variant: dind
@@ -41,15 +94,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-        with:
-          # Pin to the last-good QEMU. binfmt:latest ships QEMU v9, which has a
-          # regression that makes apt segfault / fail ("Cannot allocate memory")
-          # under arm64 emulation — this broke the multi-arch dind build.
-          # See https://github.com/tonistiigi/binfmt/issues/245
-          image: tonistiigi/binfmt:qemu-v8.1.5
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -67,23 +111,18 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.image_suffix }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=
-            type=ref,event=pr
 
-      # Build for local testing first (single platform)
+      # Build for local testing first
       - name: Build for testing
         uses: docker/build-push-action@v7
         with:
           context: .devcontainer
           file: .devcontainer/Dockerfile
           target: ${{ matrix.variant }}
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           load: true
           tags: claude-container:${{ matrix.variant }}-test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=base-common-${{ matrix.arch }}
 
       # Test the JDK: every variant inherits Java from the base-common stage,
       # so this runs for all four and catches a broken JAVA_HOME symlink too.
@@ -458,6 +497,51 @@ jobs:
             '
           echo "PASS: dockerd starts and responds"
 
+      # Test that Playwright and the Agent CLI use the browsers baked into the image.
+      # They fail in two ways: not finding the browsers (and downloading them again), or
+      # not being allowed to write next to them. --network none turns a download into a
+      # failure. Runs with and without the PLAYWRIGHT_* variables, since login shells
+      # such as `su - node` don't have them.
+      - name: Test bundled browsers are used
+        run: |
+          echo "=== Testing bundled browsers (${{ matrix.variant }}) ==="
+          for unset_env in "" "-u PLAYWRIGHT_BROWSERS_PATH -u PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"; do
+            echo "--- env ${unset_env:-as in the image}"
+            docker run --rm --network none --entrypoint /usr/bin/env \
+              claude-container:${{ matrix.variant }}-test ${unset_env} bash -c '
+                set -e
+                fail() { echo "FAIL: $*"; exit 1; }
+                DIR=/opt/playwright-browsers
+
+                [ "$(readlink -f ~/.cache/ms-playwright)" = "$DIR" ] || fail "~/.cache/ms-playwright is not the bundled browsers"
+                not_owned=$(find "$DIR" /usr/local/lib/node_modules ! -user node | head)
+                [ -z "$not_owned" ] || fail "not owned by node: $not_owned"
+                touch "$DIR/__dirlock" && rm "$DIR/__dirlock"
+
+                # Browser builds only: playwright-cli also keeps session state in here
+                browsers=$(ls -d "$DIR"/*-[0-9]*)
+                echo "Both installers find their browsers..."
+                npx playwright install chromium || fail "playwright wants to download a browser"
+                playwright-cli install-browser chromium || fail "playwright-cli wants to download a browser"
+
+                echo "Both launch them..."
+                node -e "
+                  const { chromium } = require(\"playwright\");
+                  (async () => {
+                    const browser = await chromium.launch();
+                    console.log(\"playwright:\", browser.version(), chromium.executablePath());
+                    await browser.close();
+                  })().catch(e => { console.error(e); process.exit(1); });
+                "
+                playwright-cli open "data:text/html,<h1>cli-ok</h1>"
+                playwright-cli snapshot | grep -q "cli-ok" || fail "playwright-cli did not load the page"
+                playwright-cli close
+
+                [ "$(ls -d "$DIR"/*-[0-9]*)" = "$browsers" ] || fail "browsers changed: $(ls -d "$DIR"/*-[0-9]*)"
+              '
+          done
+          echo "PASS: bundled browsers are found, writable and launched without downloads"
+
       # Test the Playwright Agent CLI is installed, the skill is baked in, and it
       # can launch the pre-installed Chromium offline (no runtime browser download).
       - name: Test Playwright Agent CLI
@@ -574,14 +658,110 @@ jobs:
 
       # Build and push multi-platform images
       - name: Build and push
+        id: push
+        if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v7
         with:
           context: .devcontainer
           file: .devcontainer/Dockerfile
           target: ${{ matrix.variant }}
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # The layers come from the test build above, still in this builder's cache.
+          # No tag yet: build-and-test adds it once both architectures have passed.
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.image_suffix }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=base-common-${{ matrix.arch }}
+
+      # Tells build-and-test that this variant passed on this architecture, and which
+      # image to tag (empty for pull requests, which don't push).
+      - name: Record result
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: echo "${DIGEST}" > "${RUNNER_TEMP}/digest-${{ matrix.arch }}"
+
+      - name: Upload result
+        uses: actions/upload-artifact@v7
+        with:
+          name: tested-${{ matrix.arch }}-${{ matrix.variant }}
+          path: ${{ runner.temp }}/digest-${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  # `build-and-test (base)` is a required status check for main, so keep this name.
+  build-and-test:
+    name: build-and-test (${{ matrix.variant }})
+    needs: test
+    # Run even if some test jobs failed: the other variants are still published, and a
+    # skipped job would count as a passed check.
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: base
+            image_suffix: ""
+          - variant: dind
+            image_suffix: "-dind"
+          - variant: opencode
+            image_suffix: "-opencode"
+          - variant: opencode-dind
+            image_suffix: "-opencode-dind"
+    steps:
+      # The result only exists if the test job passed, so these fail if it didn't.
+      - name: Check that amd64 passed
+        uses: actions/download-artifact@v8
+        with:
+          name: tested-amd64-${{ matrix.variant }}
+          path: digests
+
+      - name: Check that arm64 passed
+        uses: actions/download-artifact@v8
+        with:
+          name: tested-arm64-${{ matrix.variant }}
+          path: digests
+
+      - name: Log in to Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.image_suffix }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=
+            type=ref,event=pr
+
+      - name: Publish multi-platform image
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.image_suffix }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          args=()
+          while read -r tag; do
+            [ -z "$tag" ] || args+=(-t "$tag")
+          done <<< "$TAGS"
+          for arch in amd64 arm64; do
+            digest=$(cat "digests/digest-${arch}")
+            [[ "$digest" == sha256:* ]] || { echo "FAIL: no ${arch} image was pushed"; exit 1; }
+            args+=("${IMAGE}@${digest}")
+          done
+          docker buildx imagetools create "${args[@]}"
+
+          published=$(docker buildx imagetools inspect "$(head -1 <<< "$TAGS")")
+          echo "$published"
+          for arch in amd64 arm64; do
+            grep -q "linux/${arch}" <<< "$published" || { echo "FAIL: ${arch} is missing"; exit 1; }
+          done
