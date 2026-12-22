@@ -77,6 +77,12 @@ ENV PATH="${JAVA_HOME}/bin:${PATH}"
 # Install Playwright globally with Chromium browser (full + headless shell)
 # Pre-install browsers so they're included in the image and don't need to be downloaded at runtime
 # Create VERSION file documenting compatibility for Java Playwright users
+#
+# The npm global directories and the browsers must be owned by node: Claude self-updates,
+# and Playwright writes to the browsers directory at runtime (__dirlock, .links,
+# DEPENDENCIES_VALIDATED). If it can't, it fails or downloads the browsers again.
+# Ownership is set in the same RUN that installs the files, because a chown in a later
+# layer stores a second copy of every file (1.7 GB for these).
 RUN npm install -g playwright \
     && mkdir -p /opt/playwright-browsers \
     && PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers npx playwright install --with-deps chromium \
@@ -91,7 +97,9 @@ RUN npm install -g playwright \
     && echo "# Use com.microsoft.playwright version matching PLAYWRIGHT_VERSION above" >> /opt/playwright-browsers/VERSION \
     && echo "# Example Maven dependency:" >> /opt/playwright-browsers/VERSION \
     && echo "#   <artifactId>playwright</artifactId>" >> /opt/playwright-browsers/VERSION \
-    && echo "#   <version>${PLAYWRIGHT_VERSION}</version>" >> /opt/playwright-browsers/VERSION
+    && echo "#   <version>${PLAYWRIGHT_VERSION}</version>" >> /opt/playwright-browsers/VERSION \
+    && chown -R node:node /usr/local/lib/node_modules /usr/local/bin /opt/playwright-browsers \
+    && chmod -R 755 /opt/playwright-browsers
 
 # Install the Playwright Agent CLI (@playwright/cli) and its required browser.
 # Coding agents drive the browser with `playwright-cli` shell commands and concise
@@ -100,20 +108,19 @@ RUN npm install -g playwright \
 # chromium build pre-installed here to avoid a runtime download (which the firewall
 # would block). The agent-facing skill is installed further down, once the node
 # user's home directory exists.
+#
+# The final chown/chmod only touches what this step added (still owned by root): even a
+# no-op chown of the files from the step above would copy them into this layer.
 RUN npm install -g @playwright/cli \
     && CLI_PACKAGE_VERSION=$(npm list -g @playwright/cli --json 2>/dev/null | jq -r '.dependencies["@playwright/cli"].version // empty') \
     && PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers playwright-cli install-browser chromium --with-deps \
     && echo "" >> /opt/playwright-browsers/VERSION \
     && echo "# Playwright Agent CLI (for agent browser automation via shell commands):" >> /opt/playwright-browsers/VERSION \
     && echo "CLI_PACKAGE_VERSION=${CLI_PACKAGE_VERSION}" >> /opt/playwright-browsers/VERSION \
-    && echo "CLI_CHROMIUM_BUILD=$(ls -dt /opt/playwright-browsers/chromium-* | head -1 | xargs basename)" >> /opt/playwright-browsers/VERSION
-
-# Make npm global directories and Playwright browsers writable by node user
-# This allows Claude to self-update and Java Playwright to create lock files
-RUN chown -R node:node /usr/local/lib/node_modules \
-    && chown -R node:node /usr/local/bin \
-    && chown -R node:node /opt/playwright-browsers \
-    && chmod -R 755 /opt/playwright-browsers
+    && echo "CLI_CHROMIUM_BUILD=$(ls -dt /opt/playwright-browsers/chromium-* | head -1 | xargs basename)" >> /opt/playwright-browsers/VERSION \
+    && find /opt/playwright-browsers ! -user node ! -type l -exec chmod 755 {} + \
+    && find /usr/local/lib/node_modules /usr/local/bin /opt/playwright-browsers \
+         ! -user node -exec chown -h node:node {} +
 
 # Configure node user with sudo access
 RUN echo "node ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/node \
@@ -129,8 +136,13 @@ RUN chmod 0440 /etc/sudoers.d/container-init \
     && chmod 0755 /usr/local/sbin /usr/local/etc /var/lib/claude-container
 
 # Create directories for the node user
-RUN mkdir -p /home/node/.claude /home/node/.config/gh /commandhistory \
-    && chown -R node:node /home/node /commandhistory
+# ~/.cache/ms-playwright is where Playwright looks when PLAYWRIGHT_BROWSERS_PATH is not
+# set (e.g. in a `su - node` shell). Pointing it at the pre-installed browsers means they
+# are found there too, instead of being downloaded again.
+RUN mkdir -p /home/node/.claude /home/node/.config/gh /home/node/.cache /commandhistory \
+    && chown -R node:node /home/node /commandhistory \
+    && ln -s /opt/playwright-browsers /home/node/.cache/ms-playwright \
+    && chown -h node:node /home/node/.cache/ms-playwright
 
 # Install the Playwright Agent CLI skill into the node user's personal skills
 # directory. `playwright-cli install --skills claude` writes to ~/.claude/skills.
@@ -138,7 +150,10 @@ RUN mkdir -p /home/node/.claude /home/node/.config/gh /commandhistory \
 # (in addition to ~/.config/opencode/skills), so this single copy serves the
 # base, opencode and dind variants alike. Baking it into the image keeps it out
 # of the user's mounted workspace (no repo pollution) and available everywhere.
-RUN su - node -c "playwright-cli install --skills claude"
+#
+# `su -` clears the environment, so the browsers path is passed explicitly: without it
+# this step doesn't see the pre-installed browsers and downloads its own copy.
+RUN su - node -c "PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH} playwright-cli install --skills claude"
 
 # Install Oh My Zsh for the node user
 USER node
