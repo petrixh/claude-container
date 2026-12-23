@@ -1054,7 +1054,7 @@ Rules add up: listing both `github.com` and `github.com:22` allows 22, 80 and 44
 The full list is in [`allowed-domains.conf`](.devcontainer/allowed-domains.conf):
 
 - Claude API, login and updates (`api.anthropic.com`, `claude.ai`, ...)
-- NPM registry, Maven Central, GitHub
+- NPM registry, Maven Central, GitHub (including its container registry, `ghcr.io`)
 - Playwright browser downloads, VS Code marketplace
 - Docker Hub's fixed hosts (image pulls still fail, see [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall))
 - `opencode.ai` (OpenCode login, and the inference endpoint of its free models)
