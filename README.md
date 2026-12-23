@@ -994,7 +994,7 @@ The container starts anyway. In dev containers the output is in the `postStartCo
 - All outbound IPv6 traffic is blocked, except loopback.
 - LAN and other private ranges are blocked by default (see [LAN and Docker Host Access](#lan-and-docker-host-access)).
 - Always allowed: loopback, DNS (port 53, to any resolver), outbound SSH (port 22) to public hosts and, in the DinD variants, the containers of the Docker daemon running inside the container (`docker0` and `br-*` bridges).
-- Domains are resolved once, when the firewall loads. If a domain's IPs change (common with CDNs), run `firewall-reload`.
+- Domains are resolved once, when the firewall loads, and pinned to those IPs in the container's `/etc/hosts`. A host whose DNS answer keeps changing (e.g. GitHub) therefore stays reachable. `firewall-reload` resolves and pins them again. Names that already have their own `/etc/hosts` entry, e.g. from `--add-host`, are not pinned.
 
 #### Customizing the Domain Whitelist
 
@@ -1111,7 +1111,7 @@ firewall-reload
 
 1. Find out which whitelist was used: the startup log shows `Loading allowed domains from: ...`. If it also shows `Ignoring ...: writable by node`, mount yours [read-only](#customizing-the-domain-whitelist).
 2. Add the host to that whitelist and run `firewall-reload`.
-3. Already listed? Its IPs may have changed since the firewall loaded: run `firewall-reload`. A `Could not resolve` warning means the name didn't resolve at all.
+3. Already listed? The host may have retired the IPs it was pinned to when the firewall loaded, which can happen in a long-running container: run `firewall-reload`. Tools that query DNS directly instead of using `/etc/hosts` can also get an IP that isn't allowed. A `Could not resolve` warning means the name didn't resolve at all.
 
 For a quick test with unrestricted sudo and no whitelist of your own, you can also add it to the baked-in list. It is gone when the container is recreated:
 

@@ -220,6 +220,26 @@ jobs:
               echo "--- IPv6"
               sudo ip6tables -S OUTPUT | grep -q -- "-P OUTPUT DROP" || fail "IPv6 OUTPUT policy is not DROP"
               sudo ip6tables -S OUTPUT | grep -q -- "-A OUTPUT -o lo -j ACCEPT" || fail "IPv6 loopback not allowed"
+
+              echo "--- Domain stays reachable when its DNS answer changes"
+              # Stand-in for dig: dns.google alternates between its two real IPs
+              sudo tee /usr/bin/dig > /dev/null <<"EOS"
+              #!/bin/bash
+              [[ "$*" == *dns.google* ]] || exit 0
+              n=$(cat /var/tmp/dig-count 2>/dev/null || echo 0)
+              echo $((n + 1)) > /var/tmp/dig-count
+              if (( n % 2 )); then echo 8.8.4.4; else echo 8.8.8.8; fi
+          EOS
+              sudo sed -i "s/^ *//" /usr/bin/dig
+              pinned() { awk "\$2 == \"dns.google\" { print \$1 }" /etc/hosts; }
+              for expected in 8.8.8.8 8.8.4.4; do
+                sudo /usr/local/sbin/init-firewall.sh > /dev/null
+                [ "$(pinned)" = "$expected" ] || fail "dns.google pinned to $(pinned), expected $expected"
+                [ "$(grep -c "BEGIN claude-container firewall" /etc/hosts)" = 1 ] || fail "expected one pin block in /etc/hosts"
+                sudo iptables -S OUTPUT | grep -q -- "-d $expected/32 -p tcp -m tcp --dport 443 -j ACCEPT" || fail "pinned IP $expected not allowed"
+                allowed https://dns.google
+              done
+              blocked https://8.8.8.8            # the IP of the previous load
             '
           echo "PASS: firewall whitelist, port rules, REJECT, LAN block and IPv6 block work"
 
