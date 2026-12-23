@@ -444,7 +444,7 @@ This repository provides Claude Code and OpenCode variants. The Claude Code vari
 |---------|------|--------|----------|-------------|
 | **`claude`** (base) ⭐ | 3.47GB | ❌ No | General Claude Code development | No Docker support |
 | **`claude-docker-host`** | 3.92GB | ✅ Via host | Docker development, testing | Requires host Docker |
-| **`claude-dind`** | 3.92GB | ✅ Isolated | Secure isolation, CI/CD | Firewall blocks Docker Hub |
+| **`claude-dind`** | 3.92GB | ✅ Isolated | Secure isolation, CI/CD | Requires privileged mode |
 
 The OpenCode variants swap Claude Code for [OpenCode](https://opencode.ai) but share the
 same base (Java, Playwright, firewall, Playwright Agent CLI skill). They ship **OpenCode
@@ -454,7 +454,7 @@ changes, and [`OPENCODE_V2_UPGRADE.md`](OPENCODE_V2_UPGRADE.md) for the full ana
 | Variant | Docker | Best For | Limitations |
 |---------|--------|----------|-------------|
 | **`opencode`** | ❌ No | General OpenCode development | No Docker support |
-| **`opencode-dind`** | ✅ Isolated | OpenCode + isolated Docker daemon | Firewall blocks Docker Hub |
+| **`opencode-dind`** | ✅ Isolated | OpenCode + isolated Docker daemon | Requires privileged mode |
 
 **Quick test of `opencode-dind`** — pull the published image and drop into a shell with a working, isolated Docker daemon:
 
@@ -473,7 +473,7 @@ docker run --rm alpine:latest echo "Hello from Docker-in-Docker"
 
 Notes:
 - `--privileged` + the `claude-docker-data` volume are required for the inner daemon — the volume gives `/var/lib/docker` a non-overlay backing filesystem, otherwise `overlay2` can't mount on an overlay-backed container rootfs.
-- `SKIP_FIREWALL=1` lets the daemon pull from Docker Hub. With the firewall on, Docker Hub's CDN domains are blocked (see [Known Limitations](#known-limitations-and-workarounds)); for real Docker development use the host-socket approach instead.
+- `SKIP_FIREWALL=1` lets the daemon pull from any registry. With the firewall on, only whitelisted registries work: Docker Hub and `ghcr.io` by default (see [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall)).
 
 ### Quick Decision Guide
 
@@ -490,7 +490,7 @@ Notes:
 **Choose `claude-dind` if:**
 - You need complete isolation from host Docker
 - You're testing untrusted code
-- You're willing to work around firewall limitations
+- You only need whitelisted registries, or can add yours to the whitelist
 
 ## Quick Start
 
@@ -514,7 +514,7 @@ docker pull alpine  # Works without firewall issues!
 ```bash
 docker compose up -d claude-dind
 docker compose exec claude-dind zsh
-# Note: Docker Hub pulls blocked by firewall - see Known Limitations
+docker pull alpine  # Docker Hub is whitelisted by default
 ```
 
 ### Build the Images
@@ -803,7 +803,7 @@ docker build --target opencode \
 
 ## Docker-in-Docker Usage
 
-> **⚠️ Important:** The `claude-dind` variant's firewall blocks Docker Hub image pulls due to dynamic CDN domains. For Docker development with image pulling, use the `claude-docker-host` variant instead. See [Known Limitations](#known-limitations-and-workarounds) for details.
+> **Note:** With the firewall on, the `claude-dind` variant can only pull from whitelisted registries: Docker Hub and `ghcr.io` by default. See [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall) for details.
 
 ### When to Use Each Variant
 
@@ -829,7 +829,7 @@ docker build --target opencode \
 - ✅ Works without host Docker
 - ⚠️  Requires privileged mode
 - ⚠️  Higher resource usage (+100-200MB RAM)
-- ⚠️  Docker Hub pulls blocked by firewall
+- ⚠️  Pulls only from whitelisted registries when the firewall is on
 - ⚠️  Slower startup (~8 seconds)
 - Use when: You need isolated Docker or untrusted code testing
 
@@ -843,23 +843,32 @@ docker compose exec claude-dind zsh
 docker version
 docker compose version
 
-# Note: Docker Hub image pulls may be blocked by firewall
-# See "Known Limitations" section below for workarounds
+# Pull and run an image from Docker Hub
+docker run --rm alpine echo "Docker works"
 ```
 
 ### Known Limitations and Workarounds
 
 #### Docker Hub Image Pulls with Firewall
 
-**Issue:** Docker Hub now uses Cloudflare R2 storage with dynamic subdomains that cannot be whitelisted by domain name. Image pulls fail when the firewall is enabled.
+Pulls from Docker Hub and `ghcr.io` work with the default whitelist. If you use your own whitelist, it needs these hosts:
 
-**Symptoms:**
 ```
-failed to do request: Get "https://docker-images-prod.*.r2.cloudflarestorage.com/...":
-dial tcp 172.64.66.1:443: connect: connection refused
+registry-1.docker.io
+auth.docker.io
+production.cloudfront.docker.com         # Docker Hub image data
+ghcr.io
+pkg-containers.githubusercontent.com     # ghcr.io image data
 ```
 
-**Workarounds:**
+**If a pull is still refused:** registries redirect image downloads to a separate storage host, which can change. The error names the blocked host:
+
+```
+failed to do request: Get "https://production.cloudfront.docker.com/...":
+dial tcp 108.156.22.93:443: connect: connection refused
+```
+
+Add that host to your [whitelist](#customizing-the-domain-whitelist) and run `firewall-reload`. If that isn't possible, use one of these:
 
 **Option 1: Disable Firewall for DinD Container**
 ```bash
@@ -871,7 +880,7 @@ docker run -it --rm --privileged \
 
 **Option 2: Use Host Docker Socket (Recommended)**
 
-The `claude-docker-host` variant mounts the host's Docker socket, bypassing the firewall issue:
+The `claude-docker-host` variant mounts the host's Docker socket, so pulls don't go through the container's firewall:
 ```bash
 docker compose up -d claude-docker-host
 docker compose exec claude-docker-host zsh
@@ -994,7 +1003,7 @@ The container starts anyway. In dev containers the output is in the `postStartCo
 - All outbound IPv6 traffic is blocked, except loopback.
 - LAN and other private ranges are blocked by default (see [LAN and Docker Host Access](#lan-and-docker-host-access)).
 - Always allowed: loopback, DNS (port 53, to any resolver), outbound SSH (port 22) to public hosts and, in the DinD variants, the containers of the Docker daemon running inside the container (`docker0` and `br-*` bridges).
-- Domains are resolved once, when the firewall loads. If a domain's IPs change (common with CDNs), run `firewall-reload`.
+- Domains are resolved once, when the firewall loads, and pinned to those IPs in the container's `/etc/hosts`. A host whose DNS answer keeps changing (e.g. GitHub) therefore stays reachable. `firewall-reload` resolves and pins them again. Names that already have their own `/etc/hosts` entry, e.g. from `--add-host`, are not pinned.
 
 #### Customizing the Domain Whitelist
 
@@ -1054,9 +1063,9 @@ Rules add up: listing both `github.com` and `github.com:22` allows 22, 80 and 44
 The full list is in [`allowed-domains.conf`](.devcontainer/allowed-domains.conf):
 
 - Claude API, login and updates (`api.anthropic.com`, `claude.ai`, ...)
-- NPM registry, Maven Central, GitHub
+- NPM registry, Maven Central, GitHub (including its container registry, `ghcr.io`)
 - Playwright browser downloads, VS Code marketplace
-- Docker Hub's fixed hosts (image pulls still fail, see [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall))
+- Docker Hub, including image pulls (see [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall))
 - `opencode.ai` (OpenCode login, and the inference endpoint of its free models)
 
 Not allowed, but often needed. Most are in the file already, commented out:
@@ -1111,7 +1120,7 @@ firewall-reload
 
 1. Find out which whitelist was used: the startup log shows `Loading allowed domains from: ...`. If it also shows `Ignoring ...: writable by node`, mount yours [read-only](#customizing-the-domain-whitelist).
 2. Add the host to that whitelist and run `firewall-reload`.
-3. Already listed? Its IPs may have changed since the firewall loaded: run `firewall-reload`. A `Could not resolve` warning means the name didn't resolve at all.
+3. Already listed? The host may have retired the IPs it was pinned to when the firewall loaded, which can happen in a long-running container: run `firewall-reload`. Tools that query DNS directly instead of using `/etc/hosts` can also get an IP that isn't allowed. A `Could not resolve` warning means the name didn't resolve at all.
 
 For a quick test with unrestricted sudo and no whitelist of your own, you can also add it to the baked-in list. It is gone when the container is recreated:
 
@@ -1473,7 +1482,7 @@ Remote debugging exposes browser internals. Only enable when needed and do not e
 
 ### Docker Hub Pulls Fail in DinD
 
-The firewall blocks Docker Hub's image storage. See [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall) for workarounds.
+Usually the firewall is blocking the host that stores the image data. See [Docker Hub Image Pulls with Firewall](#docker-hub-image-pulls-with-firewall).
 
 ### Docker Daemon Fails to Start
 

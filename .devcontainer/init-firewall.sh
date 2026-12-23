@@ -12,6 +12,10 @@
 #   192.168.1.123:8080      only TCP 8080 (comma-separated lists work here too)
 #   192.168.1.0/24          the whole subnet, all ports (ports are not supported for subnets)
 # Rules add up, so listing both "github.com" and "github.com:22" allows 22, 80 and 443.
+#
+# Each domain is resolved once and pinned to those IPs in /etc/hosts. Otherwise a host
+# whose DNS answer changes between lookups (e.g. GitHub) would resolve to an IP that has
+# no rule. Running this script again resolves and pins the domains again.
 
 set -e
 
@@ -98,6 +102,38 @@ configure_ipv6() {
 
 configure_ipv6
 
+HOSTS_FILE="/etc/hosts"
+PIN_BEGIN="# BEGIN claude-container firewall (generated, do not edit)"
+PIN_END="# END claude-container firewall"
+
+# The hosts file without the pins of an earlier run
+hosts_without_pins() {
+    awk -v begin="$PIN_BEGIN" -v end="$PIN_END" \
+        '$0 == begin { skip = 1 } !skip { print } $0 == end { skip = 0 }' "$HOSTS_FILE"
+}
+
+# Replace the hosts file's content. Docker bind-mounts it, so it can't be replaced by
+# renaming a new file over it.
+write_hosts() {
+    { printf '%s\n' "$1" > "$HOSTS_FILE"; } 2>/dev/null \
+        || warn "Could not write $HOSTS_FILE: domains stop working when their DNS answer changes"
+}
+
+# Remove old pins first, so they can't be used to resolve the domains below
+BASE_HOSTS=$(hosts_without_pins)
+if [[ "$BASE_HOSTS" != "$(< "$HOSTS_FILE")" ]]; then
+    write_hosts "$BASE_HOSTS"
+fi
+
+declare -A RESOLVED=()   # domain -> its IPs, one per line
+PINS=""
+
+# True if the hosts file has its own entry for the name, e.g. from --add-host
+in_base_hosts() {
+    awk -v name="$1" '{ sub(/#.*/, ""); for (i = 2; i <= NF; i++) if (tolower($i) == name) found = 1 }
+        END { exit !found }' <<< "$BASE_HOSTS"
+}
+
 # Flush existing rules
 iptables -F OUTPUT 2>/dev/null || true
 iptables -F INPUT 2>/dev/null || true
@@ -173,17 +209,30 @@ allow_domain() {
 
     echo "Allowing: $domain (TCP ports $ports)"
 
-    # Resolve domain to IP addresses. dig queries DNS only, so fall back to getent
-    # for names that are only in /etc/hosts (e.g. --add-host=host.docker.internal:host-gateway)
-    local ips
-    ips=$(dig +short "$domain" A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)
-    if [[ -z "$ips" ]]; then
-        ips=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)
-    fi
+    # Resolve each domain only once, even if it is listed again with other ports: a
+    # second lookup could return other IPs, and every pinned IP needs all the ports.
+    local ips ip name="${domain,,}"
+    if [[ -n "${RESOLVED[$name]:-}" ]]; then
+        ips="${RESOLVED[$name]}"
+    else
+        # dig queries DNS only, so fall back to getent for names that are only in
+        # /etc/hosts (e.g. --add-host=host.docker.internal:host-gateway)
+        ips=$(dig +short "$domain" A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)
+        if [[ -z "$ips" ]]; then
+            ips=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)
+        fi
 
-    if [[ -z "$ips" ]]; then
-        warn "Could not resolve $domain"
-        return 0
+        if [[ -z "$ips" ]]; then
+            warn "Could not resolve $domain"
+            return 0
+        fi
+
+        RESOLVED[$name]="$ips"
+        if ! in_base_hosts "$name"; then
+            for ip in $ips; do
+                PINS+="$ip $name"$'\n'
+            done
+        fi
     fi
 
     # Add iptables rules for each IP
@@ -251,6 +300,11 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     process_entry "$line"
 done < "$CONFIG_FILE"
 
+# Pin the domains only now that all their IPs are allowed
+if [[ -n "$PINS" ]]; then
+    write_hosts "$BASE_HOSTS"$'\n'"$PIN_BEGIN"$'\n'"$PINS$PIN_END"
+fi
+
 # Reject private ranges that were not whitelisted above, so the port-wide rules
 # below (SSH) cannot reach the LAN
 for range in "${PRIVATE_RANGES[@]}"; do
@@ -284,7 +338,7 @@ if [[ -n "$SELF_CHECK_DOMAIN" ]]; then
     if timeout 5 bash -c "exec 3<>/dev/tcp/$SELF_CHECK_DOMAIN/443" 2>/dev/null; then
         echo "  OK: whitelisted domain reachable ($SELF_CHECK_DOMAIN:443)"
     else
-        warn "Whitelisted domain $SELF_CHECK_DOMAIN:443 not reachable (offline, or its IPs changed since resolving)"
+        warn "Whitelisted domain $SELF_CHECK_DOMAIN:443 not reachable (offline, or its IP is down)"
     fi
 fi
 
